@@ -1,6 +1,9 @@
 //! C4 Studio: a desktop editor for C4 software architecture models, built on
 //! GPUI (the UI framework behind the Zed editor).
 
+// Release builds on Windows are GUI apps, so no console window opens with them.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod editor;
 mod text_input;
 mod theme;
@@ -18,7 +21,8 @@ pub fn key(binding: &str) -> &'static str {
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
-    let file = std::env::args().nth(1).map(PathBuf::from);
+    // Finder can pass a `-psn_…` process serial number; only take real paths.
+    let file = std::env::args().skip(1).find(|a| !a.starts_with("-psn_")).map(PathBuf::from);
 
     application().run(move |cx: &mut App| {
         let fonts: Vec<Cow<'static, [u8]>> = vec![
