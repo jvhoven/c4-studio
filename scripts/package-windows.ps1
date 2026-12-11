@@ -23,7 +23,7 @@ New-Item -ItemType Directory -Force -Path $stage, (Join-Path $stage "skills") | 
 
 Copy-Item "target\$target\release\c4studio.exe" $stage
 Copy-Item "target\$target\release\c4.exe" $stage
-Copy-Item README.md $stage
+Copy-Item README.md, LICENSE $stage
 Copy-Item assets\fonts\LICENSE-Inter.txt $stage
 Copy-Item .claude\skills\c4-model (Join-Path $stage "skills") -Recurse
 

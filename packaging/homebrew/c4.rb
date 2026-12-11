@@ -7,6 +7,7 @@ class C4 < Formula
   url "https://github.com/jvhoven/homebrew-tap/releases/download/c4-studio-v@VERSION@/c4-@VERSION@-macos-universal.tar.gz"
   version "@VERSION@"
   sha256 "@SHA256@"
+  license "GPL-3.0-or-later"
 
   depends_on :macos
 

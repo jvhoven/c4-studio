@@ -43,7 +43,7 @@ lipo -create -output "$STAGE/cli/c4" \
 sed "s/@VERSION@/$VERSION/g" packaging/macos/Info.plist > "$APP/Contents/Info.plist"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 cp packaging/macos/AppIcon.icns "$APP/Contents/Resources/"
-cp assets/fonts/LICENSE-Inter.txt "$APP/Contents/Resources/"
+cp assets/fonts/LICENSE-Inter.txt LICENSE "$APP/Contents/Resources/"
 
 IDENTITY="${MACOS_SIGNING_IDENTITY:--}"
 if [ "$IDENTITY" = "-" ]; then
@@ -56,8 +56,8 @@ codesign "${SIGN_FLAGS[@]}" "$APP"
 codesign --verify --deep --strict "$APP"
 lipo -info "$APP/Contents/MacOS/c4studio"
 
-# The command line tool, with the agent skill and a README.
-cp README.md "$STAGE/cli/"
+# The command line tool, with the agent skill, a README and the license.
+cp README.md LICENSE "$STAGE/cli/"
 mkdir -p "$STAGE/cli/skills" && cp -R .claude/skills/c4-model "$STAGE/cli/skills/"
 tar -czf "$DIST/c4-$VERSION-macos-universal.tar.gz" -C "$STAGE/cli" .
 
