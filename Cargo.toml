@@ -9,7 +9,9 @@ c4-core = { path = "crates/c4-core" }
 anyhow = "1.0.105"
 dirs = "6"
 env_logger = "0.11"
+log = "0.4"
 gpui = "0.3.0"
+mlua = { version = "0.12", features = ["lua54", "vendored"] }
 gpui_platform = { version = "0.3.0", features = ["x11", "wayland"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
