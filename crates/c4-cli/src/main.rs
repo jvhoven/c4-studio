@@ -16,7 +16,6 @@ use c4_core::{
     mermaid,
     model::{Element, Kind, Relationship, Shape, Workspace},
     ops::{self, Level, path_of, resolve, resolve_relationship},
-    sample,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::Serialize;
@@ -45,9 +44,6 @@ enum Command {
         name: String,
         #[arg(short, long, default_value = "")]
         description: String,
-        /// Start from the example bookshop model.
-        #[arg(long)]
-        sample: bool,
         /// Overwrite an existing file.
         #[arg(long)]
         force: bool,
@@ -286,15 +282,12 @@ fn run(cli: Cli) -> Result<ExitCode> {
 
     // Commands that don't need an existing model.
     match &cli.command {
-        Command::Init { name, description, sample: use_sample, force } => {
+        Command::Init { name, description, force } => {
             let path = file_of(&cli)?;
             if path.exists() && !force {
                 bail!("{} already exists. Add --force to overwrite it.", path.display());
             }
-            let mut ws = if *use_sample { sample::sample_workspace() } else { Workspace::new(name.clone()) };
-            if !*use_sample || name != "Untitled workspace" {
-                ws.name = name.clone();
-            }
+            let mut ws = Workspace::new(name.clone());
             if !description.is_empty() {
                 ws.description = description.clone();
             }
