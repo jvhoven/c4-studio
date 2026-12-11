@@ -112,7 +112,19 @@ Run `c4 help <command>` for the rest (`update`, `remove`, `update-rel`, `disconn
 
 ### Agent skill
 
-`.claude/skills/c4-model/SKILL.md` teaches an agent (Claude Code, or anything that reads skills) to use `c4`: how the levels work, how to read a model, how to draw one top-down, and how to pick icons. Claude Code finds it automatically when you work in this repo. Copy the folder to `~/.claude/skills/` to have it everywhere.
+`.claude/skills/c4-model/SKILL.md` teaches an agent (Claude Code, or anything that reads skills) to use `c4`: how the levels work, how to read a model, how to draw one top-down, and how to pick icons. Claude Code finds it automatically when you work in this repo.
+
+To install it anywhere else, use the [skills CLI](https://github.com/vercel-labs/skills) (needs Node.js):
+
+```sh
+# Into the current project, for the agents it finds there
+npx skills add jvhoven/c4-studio --skill c4-model
+
+# For your user, in every project
+npx skills add jvhoven/c4-studio --skill c4-model -g
+```
+
+The skill drives the `c4` command line tool, so put `c4` on your `PATH` too: it's in the release downloads, or build it with `cargo install --path crates/c4-cli`.
 
 ## Icon packs
 
