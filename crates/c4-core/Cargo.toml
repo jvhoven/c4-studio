@@ -1,6 +1,7 @@
 [package]
 name = "c4-core"
 version = "0.1.0"
+license = "GPL-3.0-or-later"
 edition = "2024"
 description = "C4 model, diagram logic, exports and icon packs shared by C4 Studio and the c4 CLI"
 

@@ -234,6 +234,12 @@ assets/fonts/       Inter (SIL Open Font License, see LICENSE-Inter.txt)
 
 Diagram boxes are GPUI `div`s. Lines, arrowheads, the dot grid and database cylinders are painted on a GPUI `canvas`. Icons are SVGs drawn with GPUI's `img`. Positions are stored per diagram, so a box can sit in different places on different levels.
 
+## License
+
+C4 Studio is free software: you can redistribute it and/or modify it under the terms of the [GNU General Public License](LICENSE) as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version. It is distributed in the hope that it will be useful, but without any warranty; see the license for details.
+
+The bundled Inter font is under the SIL Open Font License (`assets/fonts/LICENSE-Inter.txt`). Dependencies keep their own licenses (mostly MIT and Apache-2.0).
+
 ## Ideas for next steps
 
 - Dynamic and deployment diagrams
