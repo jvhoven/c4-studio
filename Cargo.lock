@@ -737,6 +737,7 @@ dependencies = [
  "anyhow",
  "c4-core",
  "dirs",
+ "embed-resource",
  "env_logger",
  "gpui",
  "gpui_platform",

@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+<defs>
+  <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+    <stop offset="0" stop-color="#1d3f78"/>
+    <stop offset="1" stop-color="#0a1428"/>
+  </linearGradient>
+  <linearGradient id="sheen" x1="0" y1="0" x2="0" y2="1">
+    <stop offset="0" stop-color="#ffffff" stop-opacity="0.16"/>
+    <stop offset="0.5" stop-color="#ffffff" stop-opacity="0"/>
+  </linearGradient>
+  <pattern id="dots" width="48" height="48" patternUnits="userSpaceOnUse" x="20" y="20">
+    <circle cx="4" cy="4" r="3.2" fill="#ffffff" fill-opacity="0.07"/>
+  </pattern>
+  <filter id="shadow" x="-20%" y="-20%" width="140%" height="140%">
+    <feDropShadow dx="0" dy="10" stdDeviation="14" flood-color="#000" flood-opacity="0.35"/>
+  </filter>
+  <filter id="soft" x="-20%" y="-20%" width="140%" height="140%">
+    <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#020814" flood-opacity="0.45"/>
+  </filter>
+  <clipPath id="sq"><rect x="100" y="100" width="824" height="824" rx="185"/></clipPath>
+</defs>
+<g filter="url(#shadow)"><rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/></g>
+<g clip-path="url(#sq)"><rect x="100" y="100" width="824" height="824" fill="url(#dots)"/></g>
+<rect x="100" y="100" width="824" height="824" rx="185" fill="url(#sheen)"/>
+<rect x="102" y="102" width="820" height="820" rx="183" fill="none" stroke="#fff" stroke-opacity="0.12" stroke-width="4"/>
+<defs>
+  <linearGradient id="personG" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#d4e5fb"/></linearGradient>
+  <linearGradient id="boxG" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#4b97ea"/><stop offset="1" stop-color="#2a74c8"/></linearGradient>
+  <linearGradient id="dbG" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#7fb2ea"/><stop offset="0.55" stop-color="#9fc7f3"/><stop offset="1" stop-color="#6fa5e2"/></linearGradient>
+</defs>
+<!-- person -->
+<g filter="url(#soft)">
+  <circle cx="512" cy="252" r="62" fill="url(#personG)"/>
+  <path d="M404 424 q0 -102 108 -102 q108 0 108 102 v10 h-216z" fill="url(#personG)"/>
+</g>
+<!-- uses -->
+<path d="M512 458 V502" stroke="#e3eeff" stroke-width="16" stroke-linecap="round"/>
+<path d="M482 494 l30 38 l30 -38z" fill="#e3eeff"/>
+<!-- system boundary -->
+<rect x="196" y="548" width="632" height="286" rx="48" fill="#ffffff" fill-opacity="0.04" stroke="#cfe2ff" stroke-opacity="0.6" stroke-width="12" stroke-dasharray="30 20"/>
+<g filter="url(#soft)">
+  <!-- container -->
+  <rect x="246" y="596" width="232" height="190" rx="32" fill="url(#boxG)"/>
+  <rect x="282" y="650" width="120" height="16" rx="8" fill="#ffffff" fill-opacity="0.85"/>
+  <rect x="282" y="684" width="160" height="12" rx="6" fill="#ffffff" fill-opacity="0.45"/>
+  <rect x="282" y="710" width="132" height="12" rx="6" fill="#ffffff" fill-opacity="0.45"/>
+  <!-- database -->
+  <path d="M572 622 a96 30 0 0 1 192 0 v138 a96 30 0 0 1 -192 0z" fill="url(#dbG)"/>
+  <ellipse cx="668" cy="622" rx="96" ry="30" fill="#c8def8"/>
+  <path d="M572 668 a96 30 0 0 0 192 0" fill="none" stroke="#5f97d6" stroke-width="6" stroke-opacity="0.6"/>
+</g>
+<!-- reads/writes -->
+<path d="M492 691 H532" stroke="#e3eeff" stroke-width="16" stroke-linecap="round"/>
+<path d="M528 664 l36 27 l-36 27z" fill="#e3eeff"/>
+</svg>
