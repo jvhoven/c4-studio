@@ -49,8 +49,8 @@ Builds aren't signed by default. On macOS, the first time, right-click the app a
 `.github/workflows/build.yml` runs the tests on Linux for every push to `main` and every pull request. The macOS and Windows packages are only built for version tags, because those build machines are slower to get and use more Actions minutes. To build them without releasing, use **Actions → Build → Run workflow**; the packages appear under the run's **Artifacts**. Push a version tag to publish a release:
 
 ```sh
-git tag -a v1.1.0 -m "C4 Studio 1.1.0"
-git push origin v1.1.0
+git tag -a v1.3.0 -m "C4 Studio 1.3.0"
+git push origin v1.3.0
 ```
 
 The release job also publishes the macOS downloads to [jvhoven/homebrew-tap](https://github.com/jvhoven/homebrew-tap) and updates the cask and formula there from the templates in `packaging/homebrew/` (via `scripts/update-tap.sh`). Homebrew can't download from a private repository, which is why the files go to the public tap. This needs a repository secret `TAP_TOKEN`: a fine-grained token with **Contents: read and write** on the tap repo. Without it the tap step is skipped.
