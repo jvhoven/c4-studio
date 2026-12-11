@@ -34,13 +34,20 @@ fn main() {
 
     application().run(move |cx: &mut App| {
         let fonts: Vec<Cow<'static, [u8]>> = vec![
-            Cow::Borrowed(include_bytes!("../assets/fonts/Inter-Regular.otf")),
-            Cow::Borrowed(include_bytes!("../assets/fonts/Inter-Medium.otf")),
-            Cow::Borrowed(include_bytes!("../assets/fonts/Inter-SemiBold.otf")),
-            Cow::Borrowed(include_bytes!("../assets/fonts/Inter-Bold.otf")),
+            Cow::Borrowed(include_bytes!("../assets/fonts/Inter-Regular.ttf")),
+            Cow::Borrowed(include_bytes!("../assets/fonts/Inter-Medium.ttf")),
+            Cow::Borrowed(include_bytes!("../assets/fonts/Inter-SemiBold.ttf")),
+            Cow::Borrowed(include_bytes!("../assets/fonts/Inter-Bold.ttf")),
         ];
-        if let Err(err) = cx.text_system().add_fonts(fonts) {
-            eprintln!("couldn't load the bundled Inter font: {err}");
+        // Inter is TrueType (glyf) on purpose: macOS's font engine drew nothing
+        // for the CFF-flavoured .otf files.
+        match cx.text_system().add_fonts(fonts) {
+            Ok(()) => {
+                if !cx.text_system().all_font_names().iter().any(|n| n == "Inter") {
+                    eprintln!("the bundled Inter font was added but no \"Inter\" family is available; text will use a fallback font");
+                }
+            }
+            Err(err) => eprintln!("couldn't load the bundled Inter font: {err}"),
         }
 
         shortcuts::bind_keys(cx);
