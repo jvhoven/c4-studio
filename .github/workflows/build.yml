@@ -99,7 +99,13 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    env:
+      # Fine-grained token with "Contents: read and write" on the tap repo.
+      # Without it, the release is still made here; the tap is just skipped.
+      TAP_TOKEN: ${{ secrets.TAP_TOKEN }}
+      TAP_REPO: jvhoven/homebrew-tap
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -113,3 +119,37 @@ jobs:
             --repo "${{ github.repository }}" \
             --title "C4 Studio ${{ github.ref_name }}" \
             --generate-notes
+
+      # Homebrew can't download from a private repo, so the macOS downloads
+      # are published again as a release of the public tap, and the cask and
+      # formula there are pointed at them:
+      #   brew install --cask jvhoven/tap/c4-studio
+      #   brew install jvhoven/tap/c4
+      - name: Publish to the Homebrew tap
+        if: env.TAP_TOKEN != ''
+        env:
+          GH_TOKEN: ${{ secrets.TAP_TOKEN }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          TAG="c4-studio-v$VERSION"
+          FILES=("dist/C4-Studio-$VERSION-macos.dmg" "dist/c4-$VERSION-macos-universal.tar.gz")
+          if gh release view "$TAG" --repo "$TAP_REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${FILES[@]}" --repo "$TAP_REPO" --clobber
+          else
+            gh release create "$TAG" "${FILES[@]}" --repo "$TAP_REPO" \
+              --title "C4 Studio $VERSION" \
+              --notes "Downloads used by the Homebrew cask and formula in this tap."
+          fi
+
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/${TAP_REPO}.git" tap
+          scripts/update-tap.sh "$VERSION" dist tap
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Casks Formula
+          if git diff --cached --quiet; then
+            echo "tap already up to date"
+          else
+            git commit -m "c4-studio $VERSION"
+            git push origin HEAD:main
+          fi

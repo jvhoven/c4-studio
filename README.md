@@ -33,6 +33,15 @@ Ready-made builds for **macOS** (universal: Apple silicon and Intel, macOS 12+) 
 - `c4-<version>-macos-universal.tar.gz`: the `c4` command line tool and the agent skill.
 - `C4-Studio-<version>-windows-x64.zip`: `c4studio.exe`, `c4.exe` and the agent skill.
 
+On macOS you can also use Homebrew:
+
+```sh
+brew install --cask jvhoven/tap/c4-studio   # the app
+brew install jvhoven/tap/c4                 # the command line tool
+```
+
+`brew upgrade` picks up new releases. The cask clears the download quarantine, so the app opens without the right-click step below.
+
 Builds aren't signed by default. On macOS, the first time, right-click the app and choose **Open** (or run `xattr -dr com.apple.quarantine "/Applications/C4 Studio.app"`). On Windows, SmartScreen may ask you to confirm with **More info → Run anyway**.
 
 ### How releases are made
@@ -40,9 +49,11 @@ Builds aren't signed by default. On macOS, the first time, right-click the app a
 `.github/workflows/build.yml` runs on every push and pull request: it runs the tests on Linux and builds the macOS and Windows packages, which you can download from the run's **Artifacts**. Push a version tag to publish a release:
 
 ```sh
-git tag v0.1.0
-git push origin v0.1.0
+git tag -a v1.1.0 -m "C4 Studio 1.1.0"
+git push origin v1.1.0
 ```
+
+The release job also publishes the macOS downloads to [jvhoven/homebrew-tap](https://github.com/jvhoven/homebrew-tap) and updates the cask and formula there from the templates in `packaging/homebrew/` (via `scripts/update-tap.sh`). Homebrew can't download from a private repository, which is why the files go to the public tap. This needs a repository secret `TAP_TOKEN`: a fine-grained token with **Contents: read and write** on the tap repo. Without it the tap step is skipped.
 
 The packaging scripts also run locally: `scripts/package-macos.sh` on a Mac with Xcode, `scripts/package-windows.ps1` on Windows. To sign the macOS app with a Developer ID, add the repository secrets `MACOS_CERTIFICATE` (base64 of a `.p12` export), `MACOS_CERTIFICATE_PASSWORD` and `MACOS_SIGNING_IDENTITY` (such as `Developer ID Application: Your Name (TEAMID)`).
 
