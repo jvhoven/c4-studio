@@ -10,6 +10,7 @@ cask "c4-studio" do
   desc "Desktop editor for C4 software architecture models"
   homepage "https://github.com/jvhoven/homebrew-tap"
 
+  depends_on arch: :arm64
   depends_on macos: ">= :monterey"
 
   app "C4 Studio.app"
