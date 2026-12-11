@@ -1,8 +1,8 @@
 //! Lua customization, in the spirit of Neovim's init.lua.
 //!
 //! At startup (and whenever the file changes) the app runs the user's
-//! `init.lua`. It can rebind keys (`c4.keymap.set/del`), add commands with a
-//! menu entry and shortcut (`c4.command`), and react to events (`c4.on`).
+//! `init.lua`. It can rebind keys (`c4.keymap.set/del`), add commands to the
+//! command palette, with an optional menu entry and shortcut (`c4.command`), and react to events (`c4.on`).
 //!
 //! Commands and hooks get a `ctx` object to read and edit the model. Each
 //! run works on a copy: when it finishes the copy replaces the model as one
@@ -513,7 +513,8 @@ fn install_api(lua: &Lua, registry: &Rc<RefCell<Registry>>, path: &Path) -> mlua
     )?;
     c4.set("keymap", keymap)?;
 
-    // c4.command(label, { run = fn, key = "...", mode = "...", menu = "Tools" })
+    // c4.command(label, { run = fn, key = "...", mode = "...", menu = "Tools", description = "..." })
+    // Every command is in the command palette; with `menu` it's in that menu too.
     let reg = registry.clone();
     c4.set(
         "command",
@@ -528,7 +529,12 @@ fn install_api(lua: &Lua, registry: &Rc<RefCell<Registry>>, path: &Path) -> mlua
                 _ => return Err(runtime("key must be a string or a list of strings")),
             };
             let mode: Option<String> = opts.get("mode")?;
-            let menu: String = opts.get::<Option<String>>("menu")?.unwrap_or_else(|| "Tools".into());
+            // No menu: the command lives in the command palette only.
+            let menu: Option<String> = opts.get::<Option<String>>("menu")?.filter(|m| !m.trim().is_empty());
+            let detail: Option<String> = opts.get::<Option<String>>("description")?.filter(|d| !d.trim().is_empty());
+            if label.trim().is_empty() {
+                return Err(runtime("a command needs a name"));
+            }
             for k in &keys {
                 shortcuts::validate_binding(k).map_err(runtime)?;
             }
@@ -544,7 +550,7 @@ fn install_api(lua: &Lua, registry: &Rc<RefCell<Registry>>, path: &Path) -> mlua
                 };
                 r.custom.binds.push(Bind { key: Key { binding: k, context }, target: Target::Script(script) });
             }
-            r.custom.commands.push(CustomCommand { label, menu, script });
+            r.custom.commands.push(CustomCommand { label, menu, detail, script });
             Ok(())
         })?,
     )?;

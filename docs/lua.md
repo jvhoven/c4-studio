@@ -1,6 +1,6 @@
 # Customizing C4 Studio with Lua
 
-C4 Studio runs a Lua file at startup, the same way Neovim runs `init.lua`. Use it to change shortcuts, add your own commands to the menus, and run code when a model is opened or saved.
+C4 Studio runs a Lua file at startup, the same way Neovim runs `init.lua`. Use it to change shortcuts, add your own commands to the command palette and the menus, and run code when a model is opened or saved.
 
 ## Where the file lives
 
@@ -71,11 +71,14 @@ end)
 
 ## Your own commands
 
+Every command you add appears in the **command palette** (`Cmd+Shift+P` on macOS, `Ctrl+Shift+P` elsewhere), where you find it by typing part of its name. A shortcut and a menu entry are optional.
+
 ```lua
 c4.command("Mark as AWS Lambda", {
+  description = "Sets the technology and icon of the selected box",  -- optional, shown in the palette
   key = "secondary-shift-l",   -- optional; a string or a list of strings
   mode = "global",             -- optional
-  menu = "Tools",              -- optional, default "Tools"
+  menu = "Tools",              -- optional; leave it out to keep the command in the palette only
   run = function(ctx)
     local el = ctx.selection()
     if not el or el.type ~= "element" then return ctx.notify("Select a box first") end
@@ -85,7 +88,9 @@ c4.command("Mark as AWS Lambda", {
 })
 ```
 
-Commands appear in the menu you name and in the shortcuts overlay. Naming an existing menu, such as `"Arrange"`, adds the command at its end. A new name, such as `"Tools"`, creates a menu.
+With `menu`, the command also appears in that menu. Naming an existing menu, such as `"Arrange"`, adds the command at its end. A new name, such as `"Tools"`, creates a menu. Commands with a key are listed in the shortcuts overlay too.
+
+In the palette, commands you ran recently are listed first. The palette's own shortcut can be changed like any other: `c4.keymap.set("global", "secondary-k", "command_palette")`.
 
 If you leave `mode` out, a key with a modifier is global and a plain key is canvas-only.
 
