@@ -141,7 +141,7 @@ Import cleans up the vendors' file names (`Arch_AWS-Lambda_48.svg` becomes `aws/
 
 ## Keyboard shortcuts
 
-Every command is in the menu bar with its shortcut: the native menu bar on macOS, and **File · Edit · Add · Arrange · View · Navigate · Help** at the top of the window on Windows and Linux. **Help → Keyboard Shortcuts** (`Ctrl+/` or `F1`) shows them all at once. `Ctrl` is `Cmd` on macOS.
+Every command is in the menu bar with its shortcut: the native menu bar on macOS, and **File · Edit · Add · Arrange · View · Navigate · Help** (plus any menus your `init.lua` adds) at the top of the window on Windows and Linux. **Help → Keyboard Shortcuts** (`Ctrl+/` or `F1`) shows them all at once. `Ctrl` is `Cmd` on macOS.
 
 | | |
 |---|---|
@@ -161,6 +161,30 @@ Every command is in the menu bar with its shortcut: the native menu bar on macOS
 
 Single keys (digits, arrows, `Enter`, `Tab`, `Delete`) only act on the diagram, so they never get in the way while you type in a field. Shortcuts are defined in one table in `src/shortcuts.rs`, which also builds the menus and the shortcuts overlay.
 
+## Customizing with Lua
+
+Like Neovim, C4 Studio runs an `init.lua` at startup. It lives at `~/.config/c4studio/init.lua` on macOS and Linux and at `%APPDATA%\c4studio\init.lua` on Windows. **Help → Edit Config** (`Ctrl+,`) opens it, creating a commented starter file if needed. Changes apply as soon as you save the file.
+
+```lua
+-- Rebind built-in commands
+c4.keymap.set("canvas", "g g", "go_to_landscape")
+c4.keymap.del("canvas", "tab")
+
+-- Add your own command, with a shortcut and a menu entry
+c4.command("Mark as AWS Lambda", {
+  key = "secondary-shift-l",          -- secondary = Cmd on macOS, Ctrl elsewhere
+  run = function(ctx)
+    local el = ctx.selection()
+    if el and el.type == "element" then el.technology = "AWS Lambda" end
+  end,
+})
+
+-- Run code on events
+c4.on("save", function(ctx, path) ctx.export("mermaid", "architecture.mmd") end)
+```
+
+Each command run is one undo step. A command that fails changes nothing, and its error shows in the window with the `init.lua` line it came from. The full API is in [docs/lua.md](docs/lua.md).
+
 ## Code layout
 
 ```
@@ -174,7 +198,10 @@ crates/c4-core/     The model as a library, shared by the app and the CLI
   sample.rs         Bookshop model used as a test fixture
 crates/c4-cli/      The `c4` command line tool
 src/editor.rs       The window: canvas, palette, model tree, inspector, files, undo, live reload
-src/shortcuts.rs    Every command and its keys: bindings, menus, shortcuts overlay
+src/shortcuts.rs    Every command and its keys: bindings, menus, shortcuts overlay, plus
+                    what init.lua adds or rebinds
+src/scripting/      Lua (mlua, Lua 5.4): loads init.lua, the c4.* API, the ctx object
+                    commands and hooks get (prelude.lua), the starter config
 src/text_input.rs   Single-line text field (adapted from GPUI's input example)
 src/theme.rs        Colours
 .claude/skills/     The agent skill
@@ -196,3 +223,4 @@ Diagram boxes are GPUI `div`s. Lines, arrowheads, the dot grid and database cyli
 - Import from Structurizr DSL
 - Automatic layout
 - Element tags and custom colours
+- More Lua events (selection changed, element added) and a plugin folder

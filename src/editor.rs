@@ -4,7 +4,7 @@
 use std::{cell::Cell, collections::HashMap, path::PathBuf, rc::Rc, sync::Arc, time::{Duration, SystemTime}};
 
 use gpui::{
-    AnyElement, BoxShadow, Image, ImageFormat, img, ClickEvent, Context, Div, Entity, FocusHandle, FontWeight,
+    AnyElement, App, BoxShadow, Image, ImageFormat, img, ClickEvent, Context, Div, Entity, FocusHandle, FontWeight,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, PathPromptOptions,
     Pixels, ScrollDelta, ScrollEvent, SharedString, Stateful, Subscription, Window, actions,
     ClipboardItem, canvas, deferred, div, fill, hsla, point, prelude::*, px, size,
@@ -18,6 +18,7 @@ use c4_core::{
     model::{Diagram, Element, Kind, NODE_H, NODE_W, Pos, Shape, Workspace, box_exit, distance_to_segment},
 };
 use crate::{
+    scripting::{self, Host, HostSelection, RunScript, Scripting},
     shortcuts::{self, Entry},
     text_input::{InputChanged, TextInput},
     theme::*,
@@ -60,6 +61,8 @@ actions!(
         NudgeUpFar,
         NudgeDownFar,
         ShowShortcuts,
+        OpenConfig,
+        ReloadConfig,
         Quit,
     ]
 );
@@ -69,8 +72,8 @@ const SIDEBAR_W: f32 = 248.0;
 const NUDGE: f32 = 10.0;
 const NUDGE_FAR: f32 = 50.0;
 
-fn undo_key() -> String {
-    shortcuts::display_for(&Undo).unwrap_or_default()
+fn undo_key(cx: &App) -> String {
+    shortcuts::display_for(&Undo, cx).unwrap_or_default()
 }
 
 /// A small key cap, like the ones printed on keyboards.
@@ -163,6 +166,8 @@ pub struct Editor {
     shortcuts_open: bool,
     /// The element arrow keys are moving, so a run of nudges is one undo step.
     nudging: Option<String>,
+    /// The user's init.lua.
+    scripting: Option<Scripting>,
     _subs: Vec<Subscription>,
 }
 
@@ -218,11 +223,12 @@ impl Editor {
             menu_closed_by: None,
             shortcuts_open: false,
             nudging: None,
+            scripting: None,
             _subs: subs,
         };
         this.watch_file(cx);
         this.sync_inputs(cx);
-        this.update_menus(cx);
+        this.load_config(false, cx);
         this
     }
 
@@ -496,13 +502,13 @@ impl Editor {
                 self.ws.remove_element(&id);
                 self.select(Selection::None, cx);
                 let extra = if nested > 0 { " and everything inside it" } else { "" };
-                self.show_toast(format!("Deleted {name}{extra}. Undo with {}.", undo_key()), cx);
+                self.show_toast(format!("Deleted {name}{extra}. Undo with {}.", undo_key(cx)), cx);
             }
             Selection::Relationship(id) => {
                 self.push_undo();
                 self.ws.remove_relationship(&id);
                 self.select(Selection::None, cx);
-                self.show_toast(format!("Deleted relationship. Undo with {}.", undo_key()), cx);
+                self.show_toast(format!("Deleted relationship. Undo with {}.", undo_key(cx)), cx);
             }
             Selection::None => {}
         }
@@ -620,9 +626,10 @@ impl Editor {
                 if self.path.as_ref() != Some(&path) {
                     self.icons = IconIndex::load(Some(&path));
                 }
-                self.path = Some(path);
+                self.path = Some(path.clone());
                 self.dirty = false;
                 self.show_toast(format!("Saved to {shown}"), cx);
+                self.run_hooks("save", Some(path), cx);
             }
             Err(err) => self.show_toast(format!("Couldn't save: {err}"), cx),
         }
@@ -665,11 +672,12 @@ impl Editor {
                 self.ws = ws;
                 self.icons = IconIndex::load(Some(&path));
                 self.disk_mtime = stamp;
-                self.path = Some(path);
+                self.path = Some(path.clone());
                 self.dirty = false;
                 self.navigate(None, cx);
                 self.sync_inputs(cx);
                 self.needs_fit = true;
+                self.run_hooks("open", Some(path), cx);
             }
             Err(err) => self.show_toast(format!("Couldn't open that file: {err}"), cx),
         }
@@ -681,7 +689,7 @@ impl Editor {
         self.path = None;
         self.navigate(None, cx);
         self.sync_inputs(cx);
-        self.show_toast(format!("New workspace. Undo with {} to get the old one back.", undo_key()), cx);
+        self.show_toast(format!("New workspace. Undo with {} to get the old one back.", undo_key(cx)), cx);
     }
 
     fn export_dsl(&mut self, _: &ExportDsl, _: &mut Window, cx: &mut Context<Self>) {
@@ -705,6 +713,124 @@ impl Editor {
         .detach();
     }
 
+    // ----- scripting (init.lua) -------------------------------------------
+
+    /// (Re)loads init.lua and applies its key bindings and commands.
+    fn load_config(&mut self, announce: bool, cx: &mut Context<Self>) {
+        let loaded = Scripting::load();
+        let path = loaded.scripting.path().display().to_string();
+        cx.set_global(loaded.custom);
+        shortcuts::bind_keys(cx);
+        self.scripting = Some(loaded.scripting);
+        self.update_menus(cx);
+        if let Some(err) = loaded.error {
+            let err = if err.starts_with("init.lua") { err } else { format!("init.lua: {err}") };
+            log::error!("{err}");
+            self.show_toast(err, cx);
+        } else if let Some(last) = loaded.notices.last() {
+            self.show_toast(last.clone(), cx);
+        } else if announce {
+            self.show_toast(format!("Reloaded {path}"), cx);
+        }
+        cx.notify();
+    }
+
+    fn reload_config(&mut self, _: &ReloadConfig, _: &mut Window, cx: &mut Context<Self>) {
+        self.load_config(true, cx);
+    }
+
+    /// Opens init.lua in the system's editor, creating a starter file first.
+    fn open_config(&mut self, _: &OpenConfig, _: &mut Window, cx: &mut Context<Self>) {
+        let path = scripting::config_path();
+        if !path.exists() {
+            let created = path
+                .parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|_| std::fs::write(&path, scripting::STARTER_CONFIG));
+            if let Err(err) = created {
+                self.show_toast(format!("Couldn't create {}: {err}", path.display()), cx);
+                return;
+            }
+        }
+        cx.open_with_system(&path);
+        self.show_toast(format!("Opened {}. Changes apply when you save it.", path.display()), cx);
+    }
+
+    fn host(&self) -> Host {
+        let selection = match &self.selection {
+            Selection::None => HostSelection::None,
+            Selection::Element(id) => HostSelection::Element(id.clone()),
+            Selection::Relationship(id) => HostSelection::Relationship(id.clone()),
+        };
+        Host::new(self.ws.clone(), self.focus.clone(), selection, self.path.clone())
+    }
+
+    fn run_script(&mut self, action: &RunScript, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(scripting) = &self.scripting else { return };
+        let result = scripting.run_script(action.id, self.host());
+        self.apply_host(result, cx);
+    }
+
+    fn run_hooks(&mut self, event: &str, path: Option<PathBuf>, cx: &mut Context<Self>) {
+        let Some(scripting) = self.scripting.as_ref().filter(|s| s.has_hooks(event)) else { return };
+        let arg = path.map(|p| p.display().to_string());
+        let result = scripting.run_hooks(event, arg, self.host());
+        self.apply_host(result, cx);
+    }
+
+    /// Takes over what a script did: one undo step for its edits, then its
+    /// navigation, selection and messages. A failed script changes nothing.
+    fn apply_host(&mut self, result: Result<Host, String>, cx: &mut Context<Self>) {
+        let host = match result {
+            Ok(host) => host,
+            Err(err) => {
+                log::error!("script: {err}");
+                self.show_toast(format!("Script error: {err}"), cx);
+                return;
+            }
+        };
+        if host.ws != self.ws {
+            self.push_undo();
+            self.ws = host.ws;
+            let valid = match &self.selection {
+                Selection::Element(id) => self.ws.element(id).is_some(),
+                Selection::Relationship(id) => self.ws.relationship(id).is_some(),
+                Selection::None => true,
+            };
+            if !valid {
+                self.selection = Selection::None;
+            }
+            if self.focus.as_ref().is_some_and(|f| self.ws.element(f).is_none()) {
+                self.focus = None;
+                self.needs_fit = true;
+            }
+            self.text_snapshot_taken = false;
+            self.sync_inputs(cx);
+        }
+        if let Some(focus) = host.navigate {
+            self.navigate(focus, cx);
+        }
+        if let Some(sel) = host.select {
+            let sel = match sel {
+                HostSelection::None => Selection::None,
+                HostSelection::Element(id) => {
+                    // Show the diagram the element is on.
+                    let parent = self.ws.element(&id).and_then(|e| e.parent.clone());
+                    if parent != self.focus && !self.ws.diagram(self.focus.as_deref()).nodes.contains(&id) {
+                        self.navigate(parent, cx);
+                    }
+                    Selection::Element(id)
+                }
+                HostSelection::Relationship(id) => Selection::Relationship(id),
+            };
+            self.select(sel, cx);
+        }
+        if let Some(msg) = host.notices.last() {
+            self.show_toast(msg.clone(), cx);
+        }
+        cx.notify();
+    }
+
     // ----- live reload ----------------------------------------------------
 
     /// Polls the open file and reloads it when another program (such as an
@@ -717,6 +843,9 @@ impl Editor {
                 tick += 1;
                 let alive = this.update(cx, |this, cx| {
                     this.check_disk(cx);
+                    if this.scripting.as_ref().is_some_and(|s| s.changed_on_disk()) {
+                        this.load_config(true, cx);
+                    }
                     if tick % 12 == 0 {
                         this.refresh_icons(cx);
                     }
@@ -1462,6 +1591,9 @@ impl Render for Editor {
             .on_action(cx.listener(Self::go_to_landscape))
             .on_action(cx.listener(Self::copy_mermaid))
             .on_action(cx.listener(Self::show_shortcuts))
+            .on_action(cx.listener(Self::run_script))
+            .on_action(cx.listener(Self::open_config))
+            .on_action(cx.listener(Self::reload_config))
             .on_action(cx.listener(|this, _: &AddItem1, w, cx| this.add_item(0, w, cx)))
             .on_action(cx.listener(|this, _: &AddItem2, w, cx| this.add_item(1, w, cx)))
             .on_action(cx.listener(|this, _: &AddItem3, w, cx| this.add_item(2, w, cx)))
@@ -1594,7 +1726,7 @@ impl Editor {
     /// File / Edit / … menus drawn in the window, for Windows and Linux.
     fn render_menubar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut bar = div().flex().flex_none().items_center().gap(px(2.0));
-        for (i, group) in shortcuts::groups(&self.add_labels()).into_iter().enumerate() {
+        for (i, group) in shortcuts::groups(&self.add_labels(), cx).into_iter().enumerate() {
             let open = self.open_menu == Some(i);
             let mut title = div()
                 .id(SharedString::from(format!("menu-{i}")))
@@ -1608,7 +1740,7 @@ impl Editor {
                         .text_color(rgb_of(if open { TEXT } else { TEXT_MUTED }))
                         .when(open, |s| s.bg(rgb_of(PANEL_RAISED)))
                         .hover(|s| s.bg(rgb_of(PANEL_RAISED)).text_color(rgb_of(TEXT)))
-                        .child(group.title),
+                        .child(group.title.clone()),
                 )
                 .on_mouse_down(
                     MouseButton::Left,
@@ -1692,7 +1824,7 @@ impl Editor {
                                         .text_size(px(12.0))
                                         .text_color(rgb_of(TEXT_FAINT))
                                         .whitespace_nowrap()
-                                        .child(shortcuts::display(k)),
+                                        .child(shortcuts::display(&k.binding)),
                                 )
                             })
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
@@ -1730,19 +1862,19 @@ impl Editor {
         };
 
         let mut columns = vec![];
-        for group in shortcuts::groups(&self.add_labels()) {
+        for group in shortcuts::groups(&self.add_labels(), cx) {
             let rows = group
                 .entries
                 .into_iter()
                 .filter_map(|e| match e {
                     Entry::Command(c) => {
-                        let keys = c.keys.iter().take(c.shown).map(|k| shortcuts::display(k)).collect();
+                        let keys = c.keys.iter().take(c.shown).map(|k| shortcuts::display(&k.binding)).collect();
                         Some(row(c.label, keys))
                     }
                     Entry::Separator => None,
                 })
                 .collect();
-            columns.push(column(group.title, rows));
+            columns.push(column(&group.title, rows));
         }
         let mouse = [
             ("Move a box", "Drag it"),
@@ -2684,12 +2816,12 @@ impl Editor {
                 }
                 let shortcuts: [(&str, Option<String>); 7] = [
                     ("Add from the palette", Some("1 – 4".into())),
-                    ("Open a system or container", shortcuts::display_for(&OpenSelected)),
-                    ("Go up a level", shortcuts::display_for(&GoUp)),
-                    ("Select next box", shortcuts::display_for(&SelectNext)),
+                    ("Open a system or container", shortcuts::display_for(&OpenSelected, cx)),
+                    ("Go up a level", shortcuts::display_for(&GoUp, cx)),
+                    ("Select next box", shortcuts::display_for(&SelectNext, cx)),
                     ("Move the selected box", Some("← ↑ → ↓".into())),
-                    ("Rename", shortcuts::display_for(&Rename)),
-                    ("Fit to screen", shortcuts::display_for(&FitView)),
+                    ("Rename", shortcuts::display_for(&Rename, cx)),
+                    ("Fit to screen", shortcuts::display_for(&FitView, cx)),
                 ];
                 let mut keys = div().flex().flex_col().gap(px(7.0));
                 for (what, key) in shortcuts {
@@ -2704,7 +2836,7 @@ impl Editor {
                             .child(div().text_color(rgb_of(TEXT_FAINT)).whitespace_nowrap().child(key.unwrap_or_default())),
                     );
                 }
-                let all_key = shortcuts::display_for(&ShowShortcuts).unwrap_or_default();
+                let all_key = shortcuts::display_for(&ShowShortcuts, cx).unwrap_or_default();
                 keys = keys.child(
                     button("all-shortcuts", format!("All keyboard shortcuts  ·  {all_key}"), cx, |this, w, cx| {
                         this.show_shortcuts(&ShowShortcuts, w, cx)

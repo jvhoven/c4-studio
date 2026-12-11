@@ -5,6 +5,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod editor;
+mod scripting;
 mod shortcuts;
 mod text_input;
 mod theme;
@@ -36,7 +37,6 @@ fn main() {
             eprintln!("couldn't load the bundled Inter font: {err}");
         }
 
-        text_input::bind_keys(cx);
         shortcuts::bind_keys(cx);
         cx.on_action(|_: &editor::Quit, cx| cx.quit());
 
