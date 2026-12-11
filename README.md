@@ -160,6 +160,8 @@ Every command is in the menu bar with its shortcut: the native menu bar on macOS
 | Copy this diagram as Mermaid | `Ctrl+Shift+C` |
 | Zoom in / out / 100% / fit | `Ctrl+=` / `Ctrl+-` / `Ctrl+1` / `Ctrl+0` |
 
+Errors and warnings (a file that won't save, a mistake in `init.lua`, a failing script) show as a red or yellow message at the bottom of the window. They're also kept in the **Errors** menu in the top bar, which shows a count of new errors.
+
 Single keys (digits, arrows, `Enter`, `Tab`, `Delete`) only act on the diagram, so they never get in the way while you type in a field. Shortcuts are defined in one table in `src/shortcuts.rs`, which also builds the menus and the shortcuts overlay.
 
 ## Customizing with Lua

@@ -300,6 +300,7 @@ pub fn default_groups(add_labels: &[&str]) -> Vec<Group> {
             "Help",
             vec![
                 cmd_all("Keyboard Shortcuts", &["secondary-/", "f1"], None, ShowShortcuts),
+                cmd("Show Errors", &[], None, ShowErrors),
                 Separator,
                 cmd("Edit Config (init.lua)", &["secondary-,"], None, OpenConfig),
                 cmd("Reload Config", &[], None, ReloadConfig),

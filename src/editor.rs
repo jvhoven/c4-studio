@@ -1,7 +1,7 @@
 //! The editor window: palette and model tree on the left, the diagram canvas
 //! in the middle, the inspector on the right.
 
-use std::{cell::Cell, collections::HashMap, path::PathBuf, rc::Rc, sync::Arc, time::{Duration, SystemTime}};
+use std::{cell::Cell, collections::HashMap, path::PathBuf, rc::Rc, sync::Arc, time::{Duration, Instant, SystemTime}};
 
 use gpui::{
     AnyElement, App, BoxShadow, Image, ImageFormat, img, ClickEvent, Context, Div, Entity, FocusHandle, FontWeight,
@@ -62,6 +62,7 @@ actions!(
         NudgeUpFar,
         NudgeDownFar,
         ShowShortcuts,
+        ShowErrors,
         CommandPalette,
         OpenConfig,
         ReloadConfig,
@@ -149,8 +150,13 @@ pub struct Editor {
     tech_input: Entity<TextInput>,
     text_snapshot_taken: bool,
     canvas_focus: FocusHandle,
-    toast: Option<SharedString>,
+    toast: Option<(Level, SharedString)>,
     toast_gen: usize,
+    /// Errors and warnings so far, oldest first, for the errors menu.
+    notices: Vec<Notice>,
+    /// Errors since the errors menu was last opened.
+    unread_errors: usize,
+    errors_open: bool,
     needs_fit: bool,
     icons: IconIndex,
     logo: Arc<Image>,
@@ -224,6 +230,9 @@ impl Editor {
             canvas_focus,
             toast: None,
             toast_gen: 0,
+            notices: vec![],
+            unread_errors: 0,
+            errors_open: false,
             needs_fit: true,
             icons: IconIndex::load(None),
             logo: Arc::new(Image::from_bytes(
@@ -535,9 +544,10 @@ impl Editor {
     }
 
     fn cancel(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
-        if self.open_menu.is_some() || self.shortcuts_open {
+        if self.open_menu.is_some() || self.shortcuts_open || self.errors_open {
             self.open_menu = None;
             self.shortcuts_open = false;
+            self.errors_open = false;
         } else if !self.canvas_focus.is_focused(window) {
             window.focus(&self.canvas_focus, cx);
         } else if !matches!(self.drag, Drag::None) {
@@ -558,11 +568,50 @@ impl Editor {
     }
 
     fn show_toast(&mut self, msg: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.notify_level(Level::Info, msg.into(), cx);
+    }
+
+    /// Shows a warning and keeps it in the errors menu.
+    fn show_warning(&mut self, msg: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.notify_level(Level::Warning, msg.into(), cx);
+    }
+
+    /// Shows an error and keeps it in the errors menu.
+    fn show_error(&mut self, msg: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.notify_level(Level::Error, msg.into(), cx);
+    }
+
+    fn notify_level(&mut self, level: Level, msg: SharedString, cx: &mut Context<Self>) {
+        if level != Level::Info {
+            match level {
+                Level::Error => log::error!("{msg}"),
+                _ => log::warn!("{msg}"),
+            }
+            // The same message again (a config saved twice with the same typo) counts up.
+            match self.notices.last_mut() {
+                Some(last) if last.text == msg && last.level == level => {
+                    last.count += 1;
+                    last.at = Instant::now();
+                }
+                _ => self.notices.push(Notice { level, text: msg.clone(), at: Instant::now(), count: 1 }),
+            }
+            if self.notices.len() > MAX_NOTICES {
+                self.notices.remove(0);
+            }
+            if level == Level::Error && !self.errors_open {
+                self.unread_errors += 1;
+            }
+        }
         self.toast_gen += 1;
         let generation = self.toast_gen;
-        self.toast = Some(msg.into());
+        self.toast = Some((level, msg));
+        let shown_for = match level {
+            Level::Info => 2800,
+            Level::Warning => 5000,
+            Level::Error => 8000,
+        };
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_millis(2800)).await;
+            cx.background_executor().timer(Duration::from_millis(shown_for)).await;
             this.update(cx, |this, cx| {
                 if this.toast_gen == generation {
                     this.toast = None;
@@ -651,7 +700,7 @@ impl Editor {
                 self.show_toast(format!("Saved to {shown}"), cx);
                 self.run_hooks("save", Some(path), cx);
             }
-            Err(err) => self.show_toast(format!("Couldn't save: {err}"), cx),
+            Err(err) => self.show_error(format!("Couldn't save: {err}"), cx),
         }
     }
 
@@ -672,7 +721,7 @@ impl Editor {
                 Ok(Ok(None)) => {}
                 _ => {
                     this.update(cx, |this, cx| {
-                        this.show_toast(
+                        this.show_warning(
                             "No file dialog is available here. Start C4 Studio with a file instead: c4studio path/to/model.c4.json",
                             cx,
                         )
@@ -699,7 +748,7 @@ impl Editor {
                 self.needs_fit = true;
                 self.run_hooks("open", Some(path), cx);
             }
-            Err(err) => self.show_toast(format!("Couldn't open that file: {err}"), cx),
+            Err(err) => self.show_error(format!("Couldn't open that file: {err}"), cx),
         }
     }
 
@@ -726,7 +775,7 @@ impl Editor {
             let res = std::fs::write(&path, text);
             this.update(cx, |this, cx| match res {
                 Ok(()) => this.show_toast(format!("Exported Structurizr DSL to {}", path.display()), cx),
-                Err(err) => this.show_toast(format!("Couldn't export: {err}"), cx),
+                Err(err) => this.show_error(format!("Couldn't export: {err}"), cx),
             })
             .ok();
         })
@@ -745,8 +794,7 @@ impl Editor {
         self.update_menus(cx);
         if let Some(err) = loaded.error {
             let err = if err.starts_with("init.lua") { err } else { format!("init.lua: {err}") };
-            log::error!("{err}");
-            self.show_toast(err, cx);
+            self.show_error(err, cx);
         } else if let Some(last) = loaded.notices.last() {
             self.show_toast(last.clone(), cx);
         } else if announce {
@@ -768,7 +816,7 @@ impl Editor {
                 .map_or(Ok(()), std::fs::create_dir_all)
                 .and_then(|_| std::fs::write(&path, scripting::STARTER_CONFIG));
             if let Err(err) = created {
-                self.show_toast(format!("Couldn't create {}: {err}", path.display()), cx);
+                self.show_error(format!("Couldn't create {}: {err}", path.display()), cx);
                 return;
             }
         }
@@ -804,8 +852,7 @@ impl Editor {
         let host = match result {
             Ok(host) => host,
             Err(err) => {
-                log::error!("script: {err}");
-                self.show_toast(format!("Script error: {err}"), cx);
+                self.show_error(format!("Script error: {err}"), cx);
                 return;
             }
         };
@@ -887,7 +934,7 @@ impl Editor {
         if self.dirty {
             if self.warned_mtime != Some(stamp) {
                 self.warned_mtime = Some(stamp);
-                self.show_toast(
+                self.show_warning(
                     "The file was changed by another program. Save to keep your version, or Open it again to load theirs.",
                     cx,
                 );
@@ -1141,6 +1188,176 @@ impl Editor {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         let (level, name) = self.level();
         self.show_toast(format!("Copied the {level} {name} diagram as Mermaid"), cx);
+    }
+
+    // ----- errors menu ----------------------------------------------------
+
+    fn show_errors(&mut self, _: &ShowErrors, _: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_errors(cx);
+    }
+
+    fn toggle_errors(&mut self, cx: &mut Context<Self>) {
+        self.errors_open = !self.errors_open;
+        if self.errors_open {
+            self.open_menu = None;
+            self.unread_errors = 0;
+        }
+        cx.notify();
+    }
+
+    /// The top bar button: "Errors", with a red count of unread ones.
+    fn render_errors_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let unread = self.unread_errors;
+        let label = div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child("Errors")
+            .when(unread > 0, |s| {
+                s.child(
+                    div()
+                        .min_w(px(18.0))
+                        .h(px(18.0))
+                        .px(px(5.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(999.0))
+                        .bg(rgb_of(DANGER))
+                        .text_color(rgb_of(APP_BG))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::BOLD)
+                        .child(if unread > 99 { "99+".to_string() } else { unread.to_string() }),
+                )
+            });
+        let mut b = button("errors", "", cx, |this, _, cx| this.toggle_errors(cx)).child(label);
+        if self.notices.is_empty() {
+            b = b.text_color(rgb_of(TEXT_FAINT));
+        }
+        if self.errors_open {
+            b = b.bg(rgb_of(PANEL_RAISED)).border_color(rgb_of(BORDER_STRONG));
+        }
+        div()
+            .relative()
+            .child(b)
+            .when(self.errors_open, |s| {
+                s.child(deferred(div().absolute().top(px(36.0)).right(px(0.0)).child(self.render_errors_panel(cx))))
+            })
+    }
+
+    fn render_errors_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut list = div().id("errors-list").max_h(px(440.0)).overflow_y_scroll().flex().flex_col();
+        for (i, n) in self.notices.iter().enumerate().rev() {
+            let text = n.text.clone();
+            let color = match n.level {
+                Level::Error => DANGER,
+                _ => SELECT,
+            };
+            list = list.child(
+                div()
+                    .flex()
+                    .gap(px(10.0))
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .border_t_1()
+                    .border_color(rgb_of(BORDER))
+                    .child(div().flex_none().mt(px(5.0)).size(px(8.0)).rounded(px(999.0)).bg(rgb_of(color)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(div().text_size(px(12.5)).text_color(rgb_of(TEXT)).child(text.clone()))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .text_size(px(11.0))
+                                    .text_color(rgb_of(TEXT_FAINT))
+                                    .child(match n.count {
+                                        1 => ago(n.at),
+                                        c => format!("{} · {c} times", ago(n.at)),
+                                    })
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("copy-notice-{i}")))
+                                            .cursor_pointer()
+                                            .text_color(rgb_of(TEXT_MUTED))
+                                            .hover(|s| s.text_color(rgb_of(ACCENT)))
+                                            .child("Copy")
+                                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+                                                this.show_toast("Copied", cx);
+                                            })),
+                                    ),
+                            ),
+                    ),
+            );
+        }
+        if self.notices.is_empty() {
+            list = list.child(
+                div()
+                    .px(px(14.0))
+                    .py(px(18.0))
+                    .border_t_1()
+                    .border_color(rgb_of(BORDER))
+                    .text_size(px(12.5))
+                    .text_color(rgb_of(TEXT_FAINT))
+                    .child("No errors. Problems with files, init.lua and scripts show up here."),
+            );
+        }
+        div()
+            .id("errors-panel")
+            .w(px(440.0))
+            .flex()
+            .flex_col()
+            .rounded(px(10.0))
+            .bg(rgb_of(PANEL_RAISED))
+            .border_1()
+            .border_color(rgb_of(BORDER_STRONG))
+            .shadow(vec![BoxShadow {
+                color: hsla(0.0, 0.0, 0.0, 0.45),
+                offset: point(px(0.0), px(10.0)),
+                blur_radius: px(28.0),
+                spread_radius: px(0.0),
+                inset: false,
+            }])
+            .occlude()
+            .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                if this.errors_open {
+                    this.errors_open = false;
+                    cx.notify();
+                }
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Errors and warnings"))
+                    .when(!self.notices.is_empty(), |s| {
+                        s.child(
+                            div()
+                                .id("clear-notices")
+                                .cursor_pointer()
+                                .text_size(px(12.0))
+                                .text_color(rgb_of(TEXT_MUTED))
+                                .hover(|s| s.text_color(rgb_of(ACCENT)))
+                                .child("Clear")
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.notices.clear();
+                                    this.unread_errors = 0;
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            )
+            .child(list)
     }
 
     // ----- command palette ------------------------------------------------
@@ -1502,7 +1719,7 @@ impl Editor {
                     self.select(Selection::Relationship(rel), cx);
                     self.desc_input.update(cx, |i, cx| i.focus_and_select(window, cx));
                 } else {
-                    self.show_toast("Those two can't be connected: one is inside the other.", cx);
+                    self.show_warning("Those two can't be connected: one is inside the other.", cx);
                 }
             }
         }
@@ -1694,6 +1911,34 @@ fn section_label(text: &'static str) -> Div {
         .child(text)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Level {
+    Info,
+    Warning,
+    Error,
+}
+
+struct Notice {
+    level: Level,
+    text: SharedString,
+    /// When it last happened.
+    at: Instant,
+    /// How many times in a row.
+    count: usize,
+}
+
+const MAX_NOTICES: usize = 100;
+
+/// "just now", "3 min ago", "2 h ago".
+fn ago(at: Instant) -> String {
+    let s = at.elapsed().as_secs();
+    match s {
+        0..=59 => "just now".into(),
+        60..=3599 => format!("{} min ago", s / 60),
+        _ => format!("{} h ago", s / 3600),
+    }
+}
+
 fn button(
     id: impl Into<SharedString>,
     label: impl Into<SharedString>,
@@ -1800,6 +2045,7 @@ impl Render for Editor {
             .on_action(cx.listener(Self::copy_mermaid))
             .on_action(cx.listener(Self::show_shortcuts))
             .on_action(cx.listener(Self::command_palette))
+            .on_action(cx.listener(Self::show_errors))
             .on_action(cx.listener(Self::run_script))
             .on_action(cx.listener(Self::open_config))
             .on_action(cx.listener(Self::reload_config))
@@ -1918,6 +2164,8 @@ impl Editor {
                     .flex_none()
                     .items_center()
                     .gap(px(6.0))
+                    .child(self.render_errors_button(cx))
+                    .child(div().w(px(1.0)).h(px(20.0)).mx(px(4.0)).bg(rgb_of(BORDER)))
                     .child(button("undo", "Undo", cx, |this, w, cx| this.undo(&Undo, w, cx)))
                     .child(button("redo", "Redo", cx, |this, w, cx| this.redo(&Redo, w, cx)))
                     .child(button("fit", "Fit", cx, |this, w, cx| this.fit_view(&FitView, w, cx)))
@@ -2736,20 +2984,53 @@ impl Editor {
                 .child("Drag the background to pan · Scroll to zoom · Double-click a box to open it · Drag + to connect"),
         );
 
-        if let Some(msg) = &self.toast {
-            root = root.child(
-                div().absolute().bottom(px(44.0)).left_0().w_full().flex().justify_center().child(
-                    div()
-                        .px(px(14.0))
-                        .py(px(8.0))
-                        .rounded(px(8.0))
-                        .bg(rgb_of(PANEL_RAISED))
-                        .border_1()
-                        .border_color(rgb_of(BORDER_STRONG))
-                        .shadow(shadow(1.0, true))
-                        .child(msg.clone()),
-                ),
-            );
+        if let Some((level, msg)) = &self.toast {
+            let level = *level;
+            let color = match level {
+                Level::Info => None,
+                Level::Warning => Some(SELECT),
+                Level::Error => Some(DANGER),
+            };
+            let toast = div()
+                .id("toast")
+                .max_w(px(720.0))
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .px(px(14.0))
+                .py(px(8.0))
+                .rounded(px(8.0))
+                .bg(rgb_of(PANEL_RAISED))
+                .border_1()
+                .border_color(color.map_or(rgb_of(BORDER_STRONG), |c| rgba_of(c, 0.7)))
+                .shadow(shadow(1.0, true))
+                .when_some(color, |s, c| s.child(div().flex_none().size(px(8.0)).rounded(px(999.0)).bg(rgb_of(c))))
+                .child(div().min_w_0().child(msg.clone()))
+                .when(level != Level::Info, |s| {
+                    s.cursor_pointer()
+                        .child(div().flex_none().text_size(px(11.5)).text_color(rgb_of(TEXT_FAINT)).child("View all"))
+                        .child(
+                            div()
+                                .id("toast-close")
+                                .flex_none()
+                                .px(px(4.0))
+                                .text_color(rgb_of(TEXT_FAINT))
+                                .hover(|s| s.text_color(rgb_of(TEXT)))
+                                .child("×")
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.toast = None;
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                })),
+                        )
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.toast = None;
+                            if !this.errors_open {
+                                this.toggle_errors(cx);
+                            }
+                        }))
+                });
+            root = root.child(div().absolute().bottom(px(44.0)).left_0().w_full().flex().justify_center().child(toast));
         }
 
         root
