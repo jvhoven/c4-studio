@@ -5,4 +5,5 @@ pub mod icons;
 pub mod mermaid;
 pub mod model;
 pub mod ops;
-pub mod sample;
+#[cfg(test)]
+mod sample;

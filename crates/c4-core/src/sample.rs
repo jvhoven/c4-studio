@@ -1,4 +1,5 @@
-//! An example workspace (an online bookshop) so the app opens on a real model.
+//! A test fixture: a small but complete model of an online bookshop, with
+//! every level, external systems, databases and implied relationships.
 
 use crate::model::{Kind, Pos, Shape, Workspace};
 

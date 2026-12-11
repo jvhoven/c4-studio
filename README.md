@@ -51,7 +51,7 @@ The packaging scripts also run locally: `scripts/package-macos.sh` on a Mac with
 Needs a **recent stable Rust**. GPUI 0.3 uses standard-library features stabilised in 2026. If the build stops with `use of unstable library feature`, run `rustup update`.
 
 ```sh
-cargo run --release                      # opens with an example model
+cargo run --release                      # opens with an empty model
 cargo run --release -- path/to/model.c4.json
 cargo test --workspace                   # model, layout, export and icon tests
 cargo build --release -p c4-cli          # the `c4` command line tool
@@ -152,7 +152,7 @@ crates/c4-core/     The model as a library, shared by the app and the CLI
   icons.rs          Icon packs: built-in pack, discovery, vendor import, search
   dsl.rs            Structurizr DSL export
   mermaid.rs        Mermaid C4 export
-  sample.rs         The example bookshop model
+  sample.rs         Bookshop model used as a test fixture
 crates/c4-cli/      The `c4` command line tool
 src/editor.rs       The window: canvas, palette, model tree, inspector, files, undo, live reload
 src/text_input.rs   Single-line text field (adapted from GPUI's input example)

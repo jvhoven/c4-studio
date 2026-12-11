@@ -54,7 +54,7 @@ fn main() {
             },
             move |window, cx| {
                 cx.new(move |cx| {
-                    let mut editor = editor::Editor::new(c4_core::sample::sample_workspace(), None, window, cx);
+                    let mut editor = editor::Editor::new(c4_core::model::Workspace::new("Untitled workspace"), None, window, cx);
                     if let Some(path) = file {
                         editor.load_from(path, cx);
                     }
