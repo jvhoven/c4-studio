@@ -8,6 +8,8 @@
     <string>C4 Studio</string>
     <key>CFBundleIdentifier</key>
     <string>com.github.jvhoven.c4studio</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleExecutable</key>
     <string>c4studio</string>
     <key>CFBundlePackageType</key>

@@ -159,8 +159,11 @@ src/text_input.rs   Single-line text field (adapted from GPUI's input example)
 src/theme.rs        Colours
 .claude/skills/     The agent skill
 scripts/            Packaging for macOS and Windows, Windows cross-compile from WSL
-packaging/macos/    Info.plist for the .app bundle
+packaging/          macOS Info.plist and icon, Windows icon resource
 .github/workflows/  CI: tests, macOS and Windows packages, releases
+assets/icon/        App icon sources (SVG). `scripts/make-icons.py` renders them into
+                    packaging/macos/AppIcon.icns and packaging/windows/c4studio.ico
+build.rs            Embeds the icon in the Windows .exe
 assets/fonts/       Inter (SIL Open Font License, see LICENSE-Inter.txt)
 ```
 

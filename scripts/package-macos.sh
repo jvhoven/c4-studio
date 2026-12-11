@@ -42,6 +42,7 @@ lipo -create -output "$STAGE/cli/c4" \
 
 sed "s/@VERSION@/$VERSION/g" packaging/macos/Info.plist > "$APP/Contents/Info.plist"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
+cp packaging/macos/AppIcon.icns "$APP/Contents/Resources/"
 cp assets/fonts/LICENSE-Inter.txt "$APP/Contents/Resources/"
 
 IDENTITY="${MACOS_SIGNING_IDENTITY:--}"

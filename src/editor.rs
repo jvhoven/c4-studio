@@ -111,6 +111,7 @@ pub struct Editor {
     toast_gen: usize,
     needs_fit: bool,
     icons: IconIndex,
+    logo: Arc<Image>,
     icon_cache: HashMap<String, Option<Arc<Image>>>,
     icon_search: Entity<TextInput>,
     /// Modification time of the file as we last read or wrote it, so
@@ -160,6 +161,10 @@ impl Editor {
             toast_gen: 0,
             needs_fit: true,
             icons: IconIndex::load(None),
+            logo: Arc::new(Image::from_bytes(
+                ImageFormat::Svg,
+                include_bytes!("../assets/icon/c4studio-small.svg").to_vec(),
+            )),
             icon_cache: HashMap::new(),
             icon_search,
             disk_mtime: None,
@@ -1485,17 +1490,7 @@ impl Editor {
                     .px(px(16.0))
                     .pt(px(16.0))
                     .pb(px(14.0))
-                    .child(
-                        // The four C4 element colours as the mark.
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .w(px(22.0))
-                            .gap(px(2.0))
-                            .children([PERSON, SYSTEM, CONTAINER, COMPONENT].map(|c| {
-                                div().size(px(10.0)).rounded(px(3.0)).bg(rgb_of(c))
-                            })),
-                    )
+                    .child(img(self.logo.clone()).size(px(30.0)).flex_none())
                     .child(
                         div()
                             .flex()
