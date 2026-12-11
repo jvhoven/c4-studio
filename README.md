@@ -112,7 +112,7 @@ Run `c4 help <command>` for the rest (`update`, `remove`, `update-rel`, `disconn
 
 ### Agent skill
 
-`.claude/skills/c4-model/SKILL.md` teaches an agent (Claude Code, or anything that reads skills) to use `c4`: how the levels work, how to read a model, how to draw one top-down, and how to pick icons. Claude Code finds it automatically when you work in this repo.
+`.claude/skills/c4-model/SKILL.md` teaches an agent (Claude Code, or anything that reads skills) to use `c4`: how the levels work, how to read a model, how to draw one top-down, how to pick icons, and how to customize the app with `init.lua` (the Lua reference ships with it). Claude Code finds it automatically when you work in this repo.
 
 To install it anywhere else, use the [skills CLI](https://github.com/vercel-labs/skills) (needs Node.js):
 
@@ -187,7 +187,7 @@ c4.command("Mark as AWS Lambda", {
 c4.on("save", function(ctx, path) ctx.export("mermaid", "architecture.mmd") end)
 ```
 
-Each command run is one undo step. A command that fails changes nothing, and its error shows in the window with the `init.lua` line it came from. The full API is in [docs/lua.md](docs/lua.md).
+`c4studio --check-config` checks the file without opening a window, and `c4studio --list-commands` prints the built-in command ids. Each command run is one undo step. A command that fails changes nothing, and its error shows in the window with the `init.lua` line it came from. The full API is in [docs/lua.md](docs/lua.md).
 
 ## Code layout
 

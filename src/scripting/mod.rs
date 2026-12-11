@@ -157,6 +157,11 @@ impl Scripting {
         mtime(&self.path) != self.mtime
     }
 
+    /// How many functions are registered for each event.
+    pub fn hook_counts(&self) -> Vec<(&str, usize)> {
+        EVENTS.iter().map(|(e, _)| (*e, self.hooks.get(*e).map_or(0, Vec::len))).collect()
+    }
+
     pub fn has_hooks(&self, event: &str) -> bool {
         self.hooks.get(event).is_some_and(|h| !h.is_empty())
     }

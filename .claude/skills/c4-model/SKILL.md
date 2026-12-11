@@ -1,6 +1,6 @@
 ---
 name: c4-model
-description: Read, draw and update C4 architecture models (.c4.json files from C4 Studio) with the `c4` CLI. Use when asked to diagram a system's architecture, document it as C4, or answer questions about a .c4.json model.
+description: Read, draw and update C4 architecture models (.c4.json files from C4 Studio) with the `c4` CLI, and customize the C4 Studio app with Lua (init.lua shortcuts, command palette commands, hooks). Use when asked to diagram a system's architecture, document it as C4, answer questions about a .c4.json model, or add commands, keybindings or automation to C4 Studio.
 ---
 
 # C4 models with the `c4` CLI
@@ -107,6 +107,41 @@ suggestions. Imports go to `.c4-icons/` next to the model (shared with the repo)
 or, with `--user`, to the user's data folder. If the person wants AWS, Azure or
 GCP icons and the pack isn't installed, ask them to download the provider's
 official icon set and run the import; don't invent icons.
+
+## Customizing the app with Lua
+
+C4 Studio runs an `init.lua` at startup and reloads it when the file is saved,
+like Neovim. It can rebind keys, add commands to the command palette
+(Cmd/Ctrl+Shift+P) and menus, and run code when a model is opened or saved.
+Read `references/lua.md` for the full API before writing one.
+
+- Find the file with `c4studio --config-path`. Typically it is
+  `~/.config/c4studio/init.lua` on macOS and Linux, and
+  `%APPDATA%\c4studio\init.lua` on Windows. On macOS the binary is
+  `/Applications/C4 Studio.app/Contents/MacOS/c4studio`.
+- It's the person's file: add to it and keep what's there. Don't rewrite it.
+- Check your work without opening a window:
+  `c4studio --check-config [path]` lists the commands, keys and hooks it
+  registers, or prints the error with its line and exits 1.
+- Built-in command ids for `c4.keymap.set` come from `c4studio --list-commands`.
+
+```lua
+c4.keymap.set("canvas", "g g", "go_to_landscape")    -- "canvas": only on the diagram
+c4.command("Mark as Lambda", {                       -- always in the command palette
+  description = "Sets the technology of the selected box",
+  key = "secondary-shift-l",                         -- optional; secondary = Cmd/Ctrl
+  menu = "Tools",                                    -- optional
+  run = function(ctx)
+    local el = ctx.selection()
+    if not el or el.type ~= "element" then return ctx.notify("Select a box first") end
+    el.technology = "AWS Lambda"
+  end,
+})
+c4.on("save", function(ctx, path) ctx.export("mermaid", "architecture.mmd") end)
+```
+
+Prefer `ctx` inside commands for interactive edits. Use the `c4` CLI for
+one-off changes to a model file.
 
 ## Notes
 
