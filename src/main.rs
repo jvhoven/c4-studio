@@ -4,6 +4,7 @@
 // Release builds on Windows are GUI apps, so no console window opens with them.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod cli;
 mod editor;
 mod palette;
 mod scripting;
@@ -24,8 +25,12 @@ pub fn key(binding: &str) -> &'static str {
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
-    // Finder can pass a `-psn_…` process serial number; only take real paths.
-    let file = std::env::args().skip(1).find(|a| !a.starts_with("-psn_")).map(PathBuf::from);
+    // Finder can pass a `-psn_…` process serial number; ignore it.
+    let args: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with("-psn_")).collect();
+    if let Some(code) = cli::run(&args) {
+        std::process::exit(code);
+    }
+    let file = args.first().map(PathBuf::from);
 
     application().run(move |cx: &mut App| {
         let fonts: Vec<Cow<'static, [u8]>> = vec![

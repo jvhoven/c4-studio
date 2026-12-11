@@ -210,3 +210,13 @@ fn starter_config_loads_cleanly() {
     // Everything in it is commented out.
     assert!(l.custom.binds.is_empty() && l.custom.commands.is_empty());
 }
+
+#[test]
+fn skill_reference_matches_the_docs() {
+    // The agent skill ships its own copy, since it's often installed alone.
+    assert_eq!(
+        include_str!("../../docs/lua.md"),
+        include_str!("../../.claude/skills/c4-model/references/lua.md"),
+        "copy docs/lua.md to .claude/skills/c4-model/references/lua.md"
+    );
+}

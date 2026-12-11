@@ -18,6 +18,10 @@ serde_json = "1.0.157"
 unicode-segmentation = "1"
 uuid = { version = "1.29.3", features = ["v4"] }
 
+[target.'cfg(windows)'.dependencies]
+# Lets `c4studio --check-config` print to the terminal it was started from.
+windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
+
 [build-dependencies]
 embed-resource = "3"
 
