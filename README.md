@@ -127,20 +127,27 @@ c4 icons search lambda                                      # -> aws/lambda, ...
 
 Import cleans up the vendors' file names (`Arch_AWS-Lambda_48.svg` becomes `aws/lambda`) and keeps one size per icon. By default the pack goes in a `.c4-icons/` folder next to the model, so you can commit it with the repo. `--user` installs it for every model instead (`~/.local/share/c4studio/icons` on Linux, `%APPDATA%\c4studio\icons` on Windows, `~/Library/Application Support/c4studio/icons` on macOS). `C4_ICONS_DIR` adds one more place to look. A pack is just a folder of SVGs, so you can make your own too.
 
-## Shortcuts
+## Keyboard shortcuts
 
-`Ctrl` is `Cmd` on macOS.
+Every command is in the menu bar with its shortcut: the native menu bar on macOS, and **File · Edit · Add · Arrange · View · Navigate · Help** at the top of the window on Windows and Linux. **Help → Keyboard Shortcuts** (`Ctrl+/` or `F1`) shows them all at once. `Ctrl` is `Cmd` on macOS.
 
 | | |
 |---|---|
-| Open a system/container | Double-click |
-| Connect | Drag the + handle, or Shift-drag |
-| Up a level / deselect | Esc |
-| Delete selection | Delete or Backspace |
-| Undo / Redo | Ctrl Z / Ctrl Shift Z |
-| Save / Save as / Open / New | Ctrl S / Ctrl Shift S / Ctrl O / Ctrl N |
-| Export Structurizr DSL | Ctrl E |
-| Fit / Zoom in / Zoom out | Ctrl 0 / Ctrl = / Ctrl - |
+| Add from the palette | `1` – `4` (what they add depends on the level you're on) |
+| Rename the selection | `F2` (new boxes start in rename mode) |
+| Select next / previous box | `Tab` / `Shift+Tab` |
+| Move the selected box | Arrow keys; with `Shift`, five times further |
+| Open a system or container | `Enter`, or double-click |
+| Go up a level / to the landscape | `Ctrl+↑` / `Ctrl+Shift+↑` |
+| Deselect, then go up | `Esc` |
+| Delete | `Delete` or `Backspace` |
+| Undo / Redo | `Ctrl+Z` / `Ctrl+Shift+Z` (also `Ctrl+Y` on Windows and Linux) |
+| New / Open / Save / Save as | `Ctrl+N` / `Ctrl+O` / `Ctrl+S` / `Ctrl+Shift+S` |
+| Export Structurizr DSL | `Ctrl+E` |
+| Copy this diagram as Mermaid | `Ctrl+Shift+C` |
+| Zoom in / out / 100% / fit | `Ctrl+=` / `Ctrl+-` / `Ctrl+1` / `Ctrl+0` |
+
+Single keys (digits, arrows, `Enter`, `Tab`, `Delete`) only act on the diagram, so they never get in the way while you type in a field. Shortcuts are defined in one table in `src/shortcuts.rs`, which also builds the menus and the shortcuts overlay.
 
 ## Code layout
 
@@ -155,6 +162,7 @@ crates/c4-core/     The model as a library, shared by the app and the CLI
   sample.rs         Bookshop model used as a test fixture
 crates/c4-cli/      The `c4` command line tool
 src/editor.rs       The window: canvas, palette, model tree, inspector, files, undo, live reload
+src/shortcuts.rs    Every command and its keys: bindings, menus, shortcuts overlay
 src/text_input.rs   Single-line text field (adapted from GPUI's input example)
 src/theme.rs        Colours
 .claude/skills/     The agent skill
