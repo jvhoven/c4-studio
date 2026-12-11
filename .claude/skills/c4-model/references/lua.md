@@ -145,6 +145,7 @@ Commands and hooks receive `ctx`. Through it they read and change the model.
 | `ctx.select(x)` | Selects an element or relationship (`nil` deselects), opening the diagram it's on |
 | `ctx.open(x)` | Opens a system's or container's diagram (`nil` opens the landscape) |
 | `ctx.notify(msg)` | Shows a message at the bottom of the window |
+| `ctx.layout()` | Arranges the boxes of the open diagram top to bottom along the relationships, like Arrange → Auto Layout. Returns `true` when anything moved |
 | `ctx.export(format, path)` | Returns the model as `"mermaid"` (the open diagram), `"dsl"` or `"json"`. With a path, also writes the file there. A relative path is relative to the model file |
 
 Wherever an element is expected, you can pass the element itself, its id, its name or its path.

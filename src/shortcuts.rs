@@ -275,6 +275,8 @@ pub fn default_groups(add_labels: &[&str]) -> Vec<Group> {
                 cmd("Move Right Further", &["shift-right"], canvas, NudgeRightFar),
                 cmd("Move Up Further", &["shift-up"], canvas, NudgeUpFar),
                 cmd("Move Down Further", &["shift-down"], canvas, NudgeDownFar),
+                Separator,
+                cmd("Auto Layout", &["secondary-shift-l"], None, AutoLayout),
             ],
         ),
         g(

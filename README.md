@@ -117,6 +117,7 @@ c4 view Shop               # what the container diagram shows, with lifted relat
 c4 get "Store API"         # details, children and relationships
 c4 validate                # errors and missing descriptions or technologies
 c4 export --format mermaid --view Shop    # or --format dsl / json
+c4 layout                  # arrange every diagram top to bottom (or: c4 layout Shop)
 ```
 
 Run `c4 help <command>` for the rest (`update`, `remove`, `update-rel`, `disconnect`, `list`, `icons`). Every edit is saved immediately. If the file is open in C4 Studio, the app picks the change up within a second. If you have unsaved edits in the app, it warns you instead of overwriting them.
@@ -160,6 +161,7 @@ Every command is in the menu bar with its shortcut: the native menu bar on macOS
 | Rename the selection | `F2` (new boxes start in rename mode) |
 | Select next / previous box | `Tab` / `Shift+Tab` |
 | Move the selected box | Arrow keys; with `Shift`, five times further |
+| Auto layout | `Ctrl+Shift+L`, or Arrange → Auto Layout: arranges the open diagram top to bottom along the relationships |
 | Open a system or container | `Enter`, or double-click |
 | Go up a level / to the landscape | `Ctrl+↑` / `Ctrl+Shift+↑` |
 | Deselect, then go up | `Esc` |
