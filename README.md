@@ -1,0 +1,152 @@
+# C4 Studio
+
+A desktop editor for [C4 model](https://c4model.com) software architecture diagrams, written in Rust on **GPUI**, the GPU-accelerated UI framework behind the Zed editor.
+
+You draw one model and look at it at different zoom levels:
+
+| Level | Diagram | Shows |
+|---|---|---|
+| 1 | System Context | People and software systems |
+| 2 | Containers | The apps, services and databases inside one system |
+| 3 | Components | The modules inside one container |
+
+Double-click a system or container to go one level down. The breadcrumb at the top (or **Esc**) takes you back up.
+
+## Features
+
+- **One model, many diagrams.** Relationships you draw between components automatically show up one level higher, between their containers or systems ("implied relationships"). Duplicates are merged.
+- **Context comes along.** A container diagram shows the people and outside systems connected to that system's containers, outside a dashed boundary.
+- **Direct manipulation.** Drag boxes to move them. Drag the **+** handle, or Shift-drag a box, onto another box to connect them. Click a line or its label to edit it.
+- **Inspector.** Edit the name, description and technology. Mark elements as external, draw containers as databases, reverse or delete relationships, and see every relationship of an element and of the things inside it.
+- **Model tree.** Every element in a hierarchy. Click to jump to the diagram it's in.
+- **Undo/redo** for everything, including typing.
+- **Files.** Saves as readable JSON (`*.c4.json`). **Export DSL** writes [Structurizr DSL](https://docs.structurizr.com/dsl), with views and styles, so you can hand a model to the wider C4 tooling.
+- **Icons.** Put an icon on any box: a built-in pack of line icons, plus vendor packs (AWS, Azure, GCP…) you import from their official SVG downloads. Pick them in the inspector or with the CLI.
+- **`c4` command line tool and agent skill.** Read and edit a model from the terminal or let an AI agent do it. The app reloads the file live while it changes, so you can watch an agent draw.
+- Pan, zoom (scroll, or Ctrl+scroll on a trackpad) and fit to screen. Bundled Inter font, so it looks the same on macOS, Windows and Linux.
+
+## Build and run
+
+Needs a **recent stable Rust**. GPUI 0.3 uses standard-library features stabilised in 2026. If the build stops with `use of unstable library feature`, run `rustup update`.
+
+```sh
+cargo run --release                      # opens with an example model
+cargo run --release -- path/to/model.c4.json
+cargo test --workspace                   # model, layout, export and icon tests
+cargo build --release -p c4-cli          # the `c4` command line tool
+```
+
+On **Linux** you also need the X11/Wayland and Vulkan development packages. On Debian or Ubuntu:
+
+```sh
+sudo apt install libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+                 libvulkan-dev libfontconfig-dev libfreetype-dev
+```
+
+On macOS you need Xcode (for Metal). Windows needs no extras.
+
+### Building the Windows .exe from WSL
+
+GPUI's Windows renderer embeds HLSL shaders that only Microsoft's `fxc.exe` can compile, so a plain cross-compile stops with "Release builds for Windows compile shaders with fxc.exe". `scripts/build-windows-from-wsl.sh` gets around this. WSL can run Windows programs, so the script compiles the shaders with the `fxc.exe` from your Windows SDK, then builds with [cargo-xwin](https://github.com/rust-cross/cargo-xwin).
+
+One-time setup in WSL:
+
+```sh
+rustup target add x86_64-pc-windows-msvc
+cargo install --locked cargo-xwin
+sudo apt install clang lld llvm
+```
+
+On the Windows side you need the Windows SDK, which comes with the Visual Studio Build Tools, for `fxc.exe`. If it's installed somewhere unusual, set `GPUI_FXC_PATH`.
+
+Then, from the project folder in WSL:
+
+```sh
+scripts/build-windows-from-wsl.sh          # release build
+scripts/build-windows-from-wsl.sh --debug  # debug build
+```
+
+It prints the Windows path of `c4studio.exe`. The first run of cargo-xwin downloads Microsoft's CRT and SDK headers, which means accepting their license.
+
+## The `c4` command line tool
+
+`c4` works on the same `.c4.json` files. Point it at one with `-f` or `C4_FILE`, refer to elements by name, path (`"Shop/Store API"`) or id, and add `--json` for machine-readable output.
+
+```sh
+export C4_FILE=shop.c4.json
+c4 init --name "Shop"
+c4 add person "Customer" -d "Buys books"
+c4 add system "Shop" -d "Online bookshop"
+c4 add container "Store API" --in Shop -t "AWS Lambda" --icon aws/lambda
+c4 add container "Orders" --in Shop -t "DynamoDB" --database
+c4 connect Customer "Store API" -d "Places orders with" -t HTTPS
+c4 show                    # the whole model as a tree
+c4 view Shop               # what the container diagram shows, with lifted relationships
+c4 get "Store API"         # details, children and relationships
+c4 validate                # errors and missing descriptions or technologies
+c4 export --format mermaid --view Shop    # or --format dsl / json
+```
+
+Run `c4 help <command>` for the rest (`update`, `remove`, `update-rel`, `disconnect`, `list`, `icons`). Every edit is saved immediately. If the file is open in C4 Studio, the app picks the change up within a second. If you have unsaved edits in the app, it warns you instead of overwriting them.
+
+### Agent skill
+
+`.claude/skills/c4-model/SKILL.md` teaches an agent (Claude Code, or anything that reads skills) to use `c4`: how the levels work, how to read a model, how to draw one top-down, and how to pick icons. Claude Code finds it automatically when you work in this repo. Copy the folder to `~/.claude/skills/` to have it everywhere.
+
+## Icon packs
+
+The built-in `c4` pack (api, database, queue, function, cache, gateway, storage, user and more) is always there. To add a vendor pack, download its official icon set, unzip it, and import the folder:
+
+```sh
+c4 icons import aws ~/Downloads/Asset-Package_07312025      # AWS Architecture Icons
+c4 icons import azure ~/Downloads/Azure_Public_Service_Icons
+c4 icons import gcp ~/Downloads/google-cloud-icons --user
+c4 icons search lambda                                      # -> aws/lambda, ...
+```
+
+Import cleans up the vendors' file names (`Arch_AWS-Lambda_48.svg` becomes `aws/lambda`) and keeps one size per icon. By default the pack goes in a `.c4-icons/` folder next to the model, so you can commit it with the repo. `--user` installs it for every model instead (`~/.local/share/c4studio/icons` on Linux, `%APPDATA%\c4studio\icons` on Windows, `~/Library/Application Support/c4studio/icons` on macOS). `C4_ICONS_DIR` adds one more place to look. A pack is just a folder of SVGs, so you can make your own too.
+
+## Shortcuts
+
+`Ctrl` is `Cmd` on macOS.
+
+| | |
+|---|---|
+| Open a system/container | Double-click |
+| Connect | Drag the + handle, or Shift-drag |
+| Up a level / deselect | Esc |
+| Delete selection | Delete or Backspace |
+| Undo / Redo | Ctrl Z / Ctrl Shift Z |
+| Save / Save as / Open / New | Ctrl S / Ctrl Shift S / Ctrl O / Ctrl N |
+| Export Structurizr DSL | Ctrl E |
+| Fit / Zoom in / Zoom out | Ctrl 0 / Ctrl = / Ctrl - |
+
+## Code layout
+
+```
+crates/c4-core/     The model as a library, shared by the app and the CLI
+  model.rs          C4 model, level logic (which elements and lifted relationships each
+                    diagram shows), auto-placement, geometry helpers
+  ops.rs            Load/save, name and path lookup, nesting rules, validation
+  icons.rs          Icon packs: built-in pack, discovery, vendor import, search
+  dsl.rs            Structurizr DSL export
+  mermaid.rs        Mermaid C4 export
+  sample.rs         The example bookshop model
+crates/c4-cli/      The `c4` command line tool
+src/editor.rs       The window: canvas, palette, model tree, inspector, files, undo, live reload
+src/text_input.rs   Single-line text field (adapted from GPUI's input example)
+src/theme.rs        Colours
+.claude/skills/     The agent skill
+scripts/            Windows cross-compile from WSL
+assets/fonts/       Inter (SIL Open Font License, see LICENSE-Inter.txt)
+```
+
+Diagram boxes are GPUI `div`s. Lines, arrowheads, the dot grid and database cylinders are painted on a GPUI `canvas`. Icons are SVGs drawn with GPUI's `img`. Positions are stored per diagram, so a box can sit in different places on different levels.
+
+## Ideas for next steps
+
+- Dynamic and deployment diagrams
+- PNG/SVG export
+- Import from Structurizr DSL
+- Automatic layout
+- Element tags and custom colours

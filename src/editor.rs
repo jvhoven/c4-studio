@@ -1,0 +1,2497 @@
+//! The editor window: palette and model tree on the left, the diagram canvas
+//! in the middle, the inspector on the right.
+
+use std::{cell::Cell, collections::HashMap, path::PathBuf, rc::Rc, sync::Arc, time::{Duration, SystemTime}};
+
+use gpui::{
+    AnyElement, App, BoxShadow, Image, ImageFormat, img, ClickEvent, Context, Div, Entity, FocusHandle, FontWeight,
+    KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, PathPromptOptions,
+    Pixels, ScrollDelta, ScrollEvent, SharedString, Stateful, Subscription, Window, actions,
+    canvas, div, fill, hsla, point, prelude::*, px, size,
+};
+
+use c4_core::{
+    dsl,
+    icons::IconIndex,
+    ops,
+    model::{Diagram, Element, Kind, NODE_H, NODE_W, Pos, Shape, Workspace, box_exit, distance_to_segment},
+};
+use crate::{
+    text_input::{InputChanged, TextInput},
+    theme::*,
+};
+
+actions!(
+    c4,
+    [
+        Undo,
+        Redo,
+        Save,
+        SaveAs,
+        Open,
+        NewWorkspace,
+        ExportDsl,
+        DeleteSelection,
+        Cancel,
+        Commit,
+        FitView,
+        ZoomIn,
+        ZoomOut,
+        Quit,
+    ]
+);
+
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new(crate::key("secondary-z"), Undo, None),
+        KeyBinding::new(crate::key("secondary-shift-z"), Redo, None),
+        KeyBinding::new("ctrl-y", Redo, None),
+        KeyBinding::new(crate::key("secondary-s"), Save, None),
+        KeyBinding::new(crate::key("secondary-shift-s"), SaveAs, None),
+        KeyBinding::new(crate::key("secondary-o"), Open, None),
+        KeyBinding::new(crate::key("secondary-n"), NewWorkspace, None),
+        KeyBinding::new(crate::key("secondary-e"), ExportDsl, None),
+        KeyBinding::new(crate::key("secondary-0"), FitView, None),
+        KeyBinding::new(crate::key("secondary-="), ZoomIn, None),
+        KeyBinding::new(crate::key("secondary--"), ZoomOut, None),
+        KeyBinding::new(crate::key("secondary-q"), Quit, None),
+        KeyBinding::new("delete", DeleteSelection, Some("Canvas")),
+        KeyBinding::new("backspace", DeleteSelection, Some("Canvas")),
+        KeyBinding::new("escape", Cancel, None),
+        KeyBinding::new("enter", Commit, Some("TextInput")),
+    ]);
+}
+
+const SIDEBAR_W: f32 = 248.0;
+const INSPECTOR_W: f32 = 312.0;
+const TOPBAR_H: f32 = 52.0;
+const HEAD: f32 = 46.0; // how far a person's head rises above the body
+const CAP: f32 = 16.0; // height of a database cylinder's top ellipse (half)
+
+#[derive(Clone, Debug, PartialEq)]
+enum Selection {
+    None,
+    Element(String),
+    Relationship(String),
+}
+
+enum Drag {
+    None,
+    Pan { start: (f32, f32), pan0: (f32, f32) },
+    Move { id: String, grab: (f32, f32), pushed: bool },
+    Connect { source: String, at: (f32, f32) },
+}
+
+#[derive(Clone, Copy)]
+enum Field {
+    Name,
+    Description,
+    Technology,
+}
+
+pub struct Editor {
+    ws: Workspace,
+    path: Option<PathBuf>,
+    dirty: bool,
+    focus: Option<String>,
+    selection: Selection,
+    pan: (f32, f32),
+    zoom: f32,
+    drag: Drag,
+    hover: Option<String>,
+    origin: Rc<Cell<(f32, f32)>>,
+    undo: Vec<Workspace>,
+    redo: Vec<Workspace>,
+    name_input: Entity<TextInput>,
+    desc_input: Entity<TextInput>,
+    tech_input: Entity<TextInput>,
+    text_snapshot_taken: bool,
+    canvas_focus: FocusHandle,
+    toast: Option<SharedString>,
+    toast_gen: usize,
+    needs_fit: bool,
+    icons: IconIndex,
+    icon_cache: HashMap<String, Option<Arc<Image>>>,
+    icon_search: Entity<TextInput>,
+    /// Modification time of the file as we last read or wrote it, so
+    /// changes made by someone else (such as the `c4` CLI) can be picked up.
+    disk_mtime: Option<SystemTime>,
+    warned_mtime: Option<SystemTime>,
+    _subs: Vec<Subscription>,
+}
+
+impl Editor {
+    pub fn new(ws: Workspace, path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let name_input = cx.new(|cx| TextInput::new("Name", cx));
+        let desc_input = cx.new(|cx| TextInput::new("What it does", cx));
+        let tech_input = cx.new(|cx| TextInput::new("e.g. Rust, PostgreSQL", cx));
+        let icon_search = cx.new(|cx| TextInput::new("Search icons", cx));
+        let subs = vec![
+            cx.subscribe(&icon_search, |_, _, _: &InputChanged, cx| cx.notify()),
+            cx.subscribe(&name_input, |this, _, _: &InputChanged, cx| this.input_changed(Field::Name, cx)),
+            cx.subscribe(&desc_input, |this, _, _: &InputChanged, cx| {
+                this.input_changed(Field::Description, cx)
+            }),
+            cx.subscribe(&tech_input, |this, _, _: &InputChanged, cx| {
+                this.input_changed(Field::Technology, cx)
+            }),
+        ];
+        let canvas_focus = cx.focus_handle();
+        window.focus(&canvas_focus, cx);
+        let mut this = Self {
+            ws,
+            path,
+            dirty: false,
+            focus: None,
+            selection: Selection::None,
+            pan: (0.0, 0.0),
+            zoom: 1.0,
+            drag: Drag::None,
+            hover: None,
+            origin: Rc::new(Cell::new((SIDEBAR_W, TOPBAR_H))),
+            undo: vec![],
+            redo: vec![],
+            name_input,
+            desc_input,
+            tech_input,
+            text_snapshot_taken: false,
+            canvas_focus,
+            toast: None,
+            toast_gen: 0,
+            needs_fit: true,
+            icons: IconIndex::load(None),
+            icon_cache: HashMap::new(),
+            icon_search,
+            disk_mtime: None,
+            warned_mtime: None,
+            _subs: subs,
+        };
+        this.watch_file(cx);
+        this.sync_inputs(cx);
+        this
+    }
+
+    // ----- model plumbing -------------------------------------------------
+
+    fn diagram(&self) -> Diagram {
+        self.ws.diagram(self.focus.as_deref())
+    }
+
+    fn push_undo(&mut self) {
+        self.undo.push(self.ws.clone());
+        if self.undo.len() > 200 {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+        self.dirty = true;
+    }
+
+    fn restore(&mut self, ws: Workspace, cx: &mut Context<Self>) {
+        self.ws = ws;
+        if let Some(f) = &self.focus
+            && self.ws.element(f).is_none()
+        {
+            self.focus = None;
+            self.needs_fit = true;
+        }
+        let valid = match &self.selection {
+            Selection::Element(id) => self.ws.element(id).is_some(),
+            Selection::Relationship(id) => self.ws.relationship(id).is_some(),
+            Selection::None => true,
+        };
+        if !valid {
+            self.selection = Selection::None;
+        }
+        self.dirty = true;
+        self.text_snapshot_taken = false;
+        self.sync_inputs(cx);
+        cx.notify();
+    }
+
+    fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(prev) = self.undo.pop() {
+            let current = std::mem::replace(&mut self.ws, prev.clone());
+            self.redo.push(current);
+            self.restore(prev, cx);
+        }
+    }
+
+    fn redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(next) = self.redo.pop() {
+            self.undo.push(self.ws.clone());
+            self.restore(next, cx);
+        }
+    }
+
+    fn select(&mut self, sel: Selection, cx: &mut Context<Self>) {
+        if sel != self.selection {
+            self.selection = sel;
+            self.text_snapshot_taken = false;
+            self.sync_inputs(cx);
+        }
+        cx.notify();
+    }
+
+    /// Loads the selected item's text into the inspector fields.
+    fn sync_inputs(&mut self, cx: &mut Context<Self>) {
+        let (name, desc, tech, desc_ph) = match &self.selection {
+            Selection::Element(id) => match self.ws.element(id) {
+                Some(e) => (e.name.clone(), e.description.clone(), e.technology.clone(), "What it does"),
+                None => Default::default(),
+            },
+            Selection::Relationship(id) => match self.ws.relationship(id) {
+                Some(r) => (String::new(), r.description.clone(), r.technology.clone(), "e.g. Reads orders from"),
+                None => Default::default(),
+            },
+            Selection::None => (
+                self.ws.name.clone(),
+                self.ws.description.clone(),
+                String::new(),
+                "What this workspace describes",
+            ),
+        };
+        self.name_input.update(cx, |i, cx| i.set_content(&name, cx));
+        self.desc_input.update(cx, |i, cx| {
+            i.set_placeholder(desc_ph);
+            i.set_content(&desc, cx)
+        });
+        self.tech_input.update(cx, |i, cx| i.set_content(&tech, cx));
+    }
+
+    fn input_changed(&mut self, field: Field, cx: &mut Context<Self>) {
+        if !self.text_snapshot_taken {
+            self.push_undo();
+            self.text_snapshot_taken = true;
+        }
+        let text = match field {
+            Field::Name => self.name_input.read(cx).content.to_string(),
+            Field::Description => self.desc_input.read(cx).content.to_string(),
+            Field::Technology => self.tech_input.read(cx).content.to_string(),
+        };
+        match self.selection.clone() {
+            Selection::Element(id) => {
+                if let Some(e) = self.ws.element_mut(&id) {
+                    match field {
+                        Field::Name => e.name = text,
+                        Field::Description => e.description = text,
+                        Field::Technology => e.technology = text,
+                    }
+                }
+            }
+            Selection::Relationship(id) => {
+                if let Some(r) = self.ws.relationship_mut(&id) {
+                    match field {
+                        Field::Description => r.description = text,
+                        Field::Technology => r.technology = text,
+                        Field::Name => {}
+                    }
+                }
+            }
+            Selection::None => match field {
+                Field::Name => self.ws.name = text,
+                Field::Description => self.ws.description = text,
+                Field::Technology => {}
+            },
+        }
+        self.dirty = true;
+        cx.notify();
+    }
+
+    fn navigate(&mut self, focus: Option<String>, cx: &mut Context<Self>) {
+        if focus != self.focus {
+            self.focus = focus;
+            self.needs_fit = true;
+            self.hover = None;
+            self.drag = Drag::None;
+        }
+        self.select(Selection::None, cx);
+    }
+
+    /// Shows the diagram an element appears in, with the element selected.
+    fn reveal(&mut self, id: &str, cx: &mut Context<Self>) {
+        let parent = self.ws.element(id).and_then(|e| e.parent.clone());
+        self.navigate(parent, cx);
+        self.select(Selection::Element(id.to_string()), cx);
+    }
+
+    fn add_element(&mut self, kind: Kind, external: bool, shape: Shape, window: &mut Window, cx: &mut Context<Self>) {
+        self.push_undo();
+        let parent = match kind {
+            Kind::Container | Kind::Component => self.focus.clone(),
+            _ => None,
+        };
+        let name = match (kind, external, shape) {
+            (_, _, Shape::Database) => "New Database".to_string(),
+            (Kind::SoftwareSystem, true, _) => "External System".to_string(),
+            (Kind::Person, true, _) => "External Person".to_string(),
+            _ => format!("New {}", kind.label()),
+        };
+        let id = self.ws.add_element(kind, &name, parent.as_deref());
+        if let Some(e) = self.ws.element_mut(&id) {
+            e.external = external;
+            e.shape = shape;
+        }
+        // Drop it near the middle of what's on screen, in a free spot.
+        let d = self.diagram();
+        let (cw, ch) = self.canvas_size(window);
+        let c = self.to_world((cw / 2.0, ch / 2.0));
+        let occupied: Vec<Pos> = d
+            .nodes
+            .iter()
+            .filter(|n| **n != id)
+            .filter_map(|n| self.ws.position(self.focus.as_deref(), n))
+            .collect();
+        let free = |p: &Pos| {
+            occupied
+                .iter()
+                .all(|o| (o.x - p.x).abs() >= NODE_W + 20.0 || (o.y - p.y).abs() >= NODE_H + 40.0)
+        };
+        // Inner elements go beside their siblings, so the boundary drawn
+        // around them doesn't swallow the surrounding context.
+        let siblings: Vec<Pos> = d
+            .nodes
+            .iter()
+            .filter(|n| **n != id && d.inner.contains(*n))
+            .filter_map(|n| self.ws.position(self.focus.as_deref(), n))
+            .collect();
+        if parent.is_some() && !siblings.is_empty() {
+            let x0 = siblings.iter().map(|p| p.x).fold(f32::MAX, f32::min);
+            let y0 = siblings.iter().map(|p| p.y).fold(f32::MAX, f32::min);
+            let x1 = siblings.iter().map(|p| p.x).fold(f32::MIN, f32::max);
+            let y1 = siblings.iter().map(|p| p.y).fold(f32::MIN, f32::max);
+            let (sx, sy) = (NODE_W + 60.0, NODE_H + 80.0);
+            let rows = ((y1 - y0) / sy).round() as i32 + 1;
+            let cols = ((x1 - x0) / sx).round() as i32 + 1;
+            // Fill gaps first, then a new column to the right, then a new row.
+            let candidates = (0..rows)
+                .flat_map(|r| (0..=cols).map(move |c| (c, r)))
+                .chain((0..=cols).map(|c| (c, rows)));
+            for (c, r) in candidates {
+                let p = Pos::new(x0 + c as f32 * sx, y0 + r as f32 * sy);
+                if free(&p) {
+                    self.ws.set_position(self.focus.as_deref(), &id, p);
+                    self.select(Selection::Element(id), cx);
+                    self.name_input.update(cx, |i, cx| i.focus_and_select(window, cx));
+                    return;
+                }
+            }
+        }
+        let mut pos = Pos::new(snap(c.0 - NODE_W / 2.0), snap(c.1 - NODE_H / 2.0));
+        'search: for ring in 0..8 {
+            for (dx, dy) in [(0, 0), (1, 0), (0, 1), (-1, 0), (0, -1), (1, 1), (-1, 1), (1, -1), (-1, -1)] {
+                let p = Pos::new(
+                    pos.x + (dx * ring) as f32 * (NODE_W + 40.0),
+                    pos.y + (dy * ring) as f32 * (NODE_H + 60.0),
+                );
+                if occupied
+                    .iter()
+                    .all(|o| (o.x - p.x).abs() >= NODE_W + 20.0 || (o.y - p.y).abs() >= NODE_H + 40.0)
+                {
+                    pos = p;
+                    break 'search;
+                }
+            }
+        }
+        self.ws.set_position(self.focus.as_deref(), &id, pos);
+        self.select(Selection::Element(id), cx);
+        self.name_input.update(cx, |i, cx| i.focus_and_select(window, cx));
+    }
+
+    fn delete_selection(&mut self, _: &DeleteSelection, _: &mut Window, cx: &mut Context<Self>) {
+        match self.selection.clone() {
+            Selection::Element(id) => {
+                let name = self.ws.name_of(&id);
+                let nested = self.ws.child_count(&id);
+                self.push_undo();
+                self.ws.remove_element(&id);
+                self.select(Selection::None, cx);
+                let extra = if nested > 0 { " and everything inside it" } else { "" };
+                self.show_toast(format!("Deleted {name}{extra}. Undo with Ctrl+Z."), cx);
+            }
+            Selection::Relationship(id) => {
+                self.push_undo();
+                self.ws.remove_relationship(&id);
+                self.select(Selection::None, cx);
+                self.show_toast("Deleted relationship. Undo with Ctrl+Z.", cx);
+            }
+            Selection::None => {}
+        }
+    }
+
+    fn cancel(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.canvas_focus.is_focused(window) {
+            window.focus(&self.canvas_focus, cx);
+        } else if !matches!(self.drag, Drag::None) {
+            self.drag = Drag::None;
+        } else if self.selection != Selection::None {
+            self.select(Selection::None, cx);
+        } else if let Some(f) = self.focus.clone() {
+            let parent = self.ws.element(&f).and_then(|e| e.parent.clone());
+            self.navigate(parent, cx);
+            self.select(Selection::Element(f), cx);
+        }
+        cx.notify();
+    }
+
+    fn commit(&mut self, _: &Commit, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.canvas_focus, cx);
+        cx.notify();
+    }
+
+    fn show_toast(&mut self, msg: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.toast_gen += 1;
+        let generation = self.toast_gen;
+        self.toast = Some(msg.into());
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(2800)).await;
+            this.update(cx, |this, cx| {
+                if this.toast_gen == generation {
+                    this.toast = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    // ----- files ----------------------------------------------------------
+
+    fn start_dir(&self) -> PathBuf {
+        self.path
+            .as_ref()
+            .and_then(|p| p.parent().map(|p| p.to_path_buf()))
+            .or_else(dirs::document_dir)
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    fn file_stem(&self) -> String {
+        let s: String = self
+            .ws
+            .name
+            .chars()
+            .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { ' ' })
+            .collect();
+        let s = s.split_whitespace().collect::<Vec<_>>().join("-");
+        if s.is_empty() { "workspace".into() } else { s }
+    }
+
+    /// Where to write when there's no file picker: the usual folder, with
+    /// a number added rather than overwriting an existing file.
+    fn fallback_path(&self, name: &str) -> PathBuf {
+        let dir = self.start_dir();
+        let (stem, ext) = name.split_once('.').unwrap_or((name, ""));
+        let mut path = dir.join(name);
+        let mut n = 2;
+        while path.exists() {
+            path = dir.join(format!("{stem}-{n}.{ext}"));
+            n += 1;
+        }
+        path
+    }
+
+    fn save(&mut self, _: &Save, window: &mut Window, cx: &mut Context<Self>) {
+        match self.path.clone() {
+            Some(path) => self.write_to(path, cx),
+            None => self.save_as(&SaveAs, window, cx),
+        }
+    }
+
+    fn save_as(&mut self, _: &SaveAs, _: &mut Window, cx: &mut Context<Self>) {
+        let name = format!("{}.c4.json", self.file_stem());
+        let fallback = self.fallback_path(&name);
+        let rx = cx.prompt_for_new_path(&self.start_dir(), Some(&name));
+        cx.spawn(async move |this, cx| {
+            match rx.await {
+                Ok(Ok(Some(path))) => {
+                    this.update(cx, |this, cx| this.write_to(path, cx)).ok();
+                }
+                Ok(Ok(None)) => {} // cancelled
+                // No file picker (e.g. WSL without a desktop portal): save
+                // next to the other files instead of doing nothing.
+                _ => {
+                    this.update(cx, |this, cx| this.write_to(fallback, cx)).ok();
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn write_to(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        match ops::save(&path, &self.ws) {
+            Ok(()) => {
+                let shown = path.display().to_string();
+                self.disk_mtime = mtime(&path);
+                if self.path.as_ref() != Some(&path) {
+                    self.icons = IconIndex::load(Some(&path));
+                }
+                self.path = Some(path);
+                self.dirty = false;
+                self.show_toast(format!("Saved to {shown}"), cx);
+            }
+            Err(err) => self.show_toast(format!("Couldn't save: {err}"), cx),
+        }
+    }
+
+    fn open(&mut self, _: &Open, _: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Open workspace".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            match rx.await {
+                Ok(Ok(Some(paths))) => {
+                    if let Some(path) = paths.into_iter().next() {
+                        this.update(cx, |this, cx| this.load_from(path, cx)).ok();
+                    }
+                }
+                Ok(Ok(None)) => {}
+                _ => {
+                    this.update(cx, |this, cx| {
+                        this.show_toast(
+                            "No file dialog is available here. Start C4 Studio with a file instead: c4studio path/to/model.c4.json",
+                            cx,
+                        )
+                    })
+                    .ok();
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn load_from(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let stamp = mtime(&path);
+        match ops::load(&path) {
+            Ok(ws) => {
+                self.push_undo();
+                self.ws = ws;
+                self.icons = IconIndex::load(Some(&path));
+                self.disk_mtime = stamp;
+                self.path = Some(path);
+                self.dirty = false;
+                self.navigate(None, cx);
+                self.sync_inputs(cx);
+                self.needs_fit = true;
+            }
+            Err(err) => self.show_toast(format!("Couldn't open that file: {err}"), cx),
+        }
+    }
+
+    fn new_workspace(&mut self, _: &NewWorkspace, _: &mut Window, cx: &mut Context<Self>) {
+        self.push_undo();
+        self.ws = Workspace::new("Untitled workspace");
+        self.path = None;
+        self.navigate(None, cx);
+        self.sync_inputs(cx);
+        self.show_toast("New workspace. Undo with Ctrl+Z to get the old one back.", cx);
+    }
+
+    fn export_dsl(&mut self, _: &ExportDsl, _: &mut Window, cx: &mut Context<Self>) {
+        let text = dsl::to_structurizr_dsl(&self.ws);
+        let name = format!("{}.dsl", self.file_stem());
+        let fallback = self.fallback_path(&name);
+        let rx = cx.prompt_for_new_path(&self.start_dir(), Some(&name));
+        cx.spawn(async move |this, cx| {
+            let path = match rx.await {
+                Ok(Ok(Some(path))) => path,
+                Ok(Ok(None)) => return,
+                _ => fallback,
+            };
+            let res = std::fs::write(&path, text);
+            this.update(cx, |this, cx| match res {
+                Ok(()) => this.show_toast(format!("Exported Structurizr DSL to {}", path.display()), cx),
+                Err(err) => this.show_toast(format!("Couldn't export: {err}"), cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    // ----- live reload ----------------------------------------------------
+
+    /// Polls the open file and reloads it when another program (such as an
+    /// agent using the `c4` CLI) changes it.
+    fn watch_file(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let mut tick = 0u32;
+            loop {
+                cx.background_executor().timer(Duration::from_millis(700)).await;
+                tick += 1;
+                let alive = this.update(cx, |this, cx| {
+                    this.check_disk(cx);
+                    if tick % 12 == 0 {
+                        this.refresh_icons(cx);
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn check_disk(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.path.clone() else { return };
+        let Some(stamp) = mtime(&path) else { return };
+        if Some(stamp) == self.disk_mtime {
+            return;
+        }
+        if self.dirty {
+            if self.warned_mtime != Some(stamp) {
+                self.warned_mtime = Some(stamp);
+                self.show_toast(
+                    "The file was changed by another program. Save to keep your version, or Open it again to load theirs.",
+                    cx,
+                );
+            }
+            return;
+        }
+        // A half-written file just fails to parse; try again next tick.
+        let Ok(ws) = ops::load(&path) else { return };
+        self.disk_mtime = Some(stamp);
+        if ws == self.ws {
+            return;
+        }
+        self.undo.push(std::mem::replace(&mut self.ws, ws));
+        self.redo.clear();
+        if let Some(f) = &self.focus
+            && self.ws.element(f).is_none()
+        {
+            self.focus = None;
+            self.needs_fit = true;
+        }
+        let keep = match &self.selection {
+            Selection::Element(id) => self.ws.element(id).is_some(),
+            Selection::Relationship(id) => self.ws.relationship(id).is_some(),
+            Selection::None => true,
+        };
+        if !keep {
+            self.selection = Selection::None;
+        }
+        self.text_snapshot_taken = false;
+        self.sync_inputs(cx);
+        self.refresh_icons(cx);
+        cx.notify();
+    }
+
+    fn refresh_icons(&mut self, cx: &mut Context<Self>) {
+        let fresh = IconIndex::load(self.path.as_deref());
+        let count = |i: &IconIndex| i.packs.iter().map(|p| p.icons.len()).sum::<usize>();
+        if fresh.packs.len() != self.icons.packs.len() || count(&fresh) != count(&self.icons) {
+            self.icons = fresh;
+            self.icon_cache.clear();
+            cx.notify();
+        }
+    }
+
+    /// Loads (once) the images for these icon ids.
+    fn warm_icons<'a>(&mut self, ids: impl IntoIterator<Item = &'a str>) {
+        for id in ids {
+            if !self.icon_cache.contains_key(id) {
+                let image = self
+                    .icons
+                    .get(id)
+                    .and_then(|i| i.svg_bytes())
+                    .map(|bytes| Arc::new(Image::from_bytes(ImageFormat::Svg, bytes)));
+                self.icon_cache.insert(id.to_string(), image);
+            }
+        }
+    }
+
+    fn icon_image(&self, id: Option<&str>) -> Option<Arc<Image>> {
+        self.icon_cache.get(id?).cloned().flatten()
+    }
+
+    fn set_icon(&mut self, icon: Option<String>, cx: &mut Context<Self>) {
+        if let Selection::Element(id) = self.selection.clone() {
+            self.push_undo();
+            if let Some(e) = self.ws.element_mut(&id) {
+                e.icon = icon;
+            }
+            cx.notify();
+        }
+    }
+
+    // ----- view transform -------------------------------------------------
+
+    fn canvas_size(&self, window: &Window) -> (f32, f32) {
+        let vp = window.viewport_size();
+        (
+            (f32::from(vp.width) - SIDEBAR_W - INSPECTOR_W).max(100.0),
+            (f32::from(vp.height) - TOPBAR_H).max(100.0),
+        )
+    }
+
+    fn to_screen(&self, p: (f32, f32)) -> (f32, f32) {
+        (p.0 * self.zoom + self.pan.0, p.1 * self.zoom + self.pan.1)
+    }
+
+    fn to_world(&self, s: (f32, f32)) -> (f32, f32) {
+        ((s.0 - self.pan.0) / self.zoom, (s.1 - self.pan.1) / self.zoom)
+    }
+
+    fn local(&self, p: gpui::Point<Pixels>) -> (f32, f32) {
+        let o = self.origin.get();
+        (f32::from(p.x) - o.0, f32::from(p.y) - o.1)
+    }
+
+    fn fit(&mut self, d: &Diagram, (cw, ch): (f32, f32)) {
+        let f = self.focus.as_deref();
+        let mut min = (f32::MAX, f32::MAX);
+        let mut max = (f32::MIN, f32::MIN);
+        for id in &d.nodes {
+            if let Some(p) = self.ws.position(f, id) {
+                min = (min.0.min(p.x), min.1.min(p.y - HEAD));
+                max = (max.0.max(p.x + NODE_W), max.1.max(p.y + NODE_H));
+            }
+        }
+        if min.0 == f32::MAX {
+            self.zoom = 1.0;
+            self.pan = (cw / 2.0 - NODE_W / 2.0, ch / 2.0 - NODE_H / 2.0);
+            return;
+        }
+        if f.is_some() {
+            min = (min.0 - 50.0, min.1 - 70.0);
+            max = (max.0 + 50.0, max.1 + 50.0);
+        }
+        let (bw, bh) = (max.0 - min.0, max.1 - min.1);
+        self.zoom = ((cw - 140.0) / bw).min((ch - 140.0) / bh).clamp(0.3, 1.1);
+        self.pan = (
+            cw / 2.0 - (min.0 + bw / 2.0) * self.zoom,
+            ch / 2.0 - (min.1 + bh / 2.0) * self.zoom,
+        );
+    }
+
+    fn zoom_at(&mut self, at: (f32, f32), factor: f32, cx: &mut Context<Self>) {
+        let w = self.to_world(at);
+        self.zoom = (self.zoom * factor).clamp(0.2, 2.5);
+        self.pan = (at.0 - w.0 * self.zoom, at.1 - w.1 * self.zoom);
+        cx.notify();
+    }
+
+    fn fit_view(&mut self, _: &FitView, window: &mut Window, cx: &mut Context<Self>) {
+        let d = self.diagram();
+        let size = self.canvas_size(window);
+        self.fit(&d, size);
+        cx.notify();
+    }
+
+    fn zoom_in(&mut self, _: &ZoomIn, window: &mut Window, cx: &mut Context<Self>) {
+        let (w, h) = self.canvas_size(window);
+        self.zoom_at((w / 2.0, h / 2.0), 1.2, cx);
+    }
+
+    fn zoom_out(&mut self, _: &ZoomOut, window: &mut Window, cx: &mut Context<Self>) {
+        let (w, h) = self.canvas_size(window);
+        self.zoom_at((w / 2.0, h / 2.0), 1.0 / 1.2, cx);
+    }
+
+    // ----- hit testing ----------------------------------------------------
+
+    fn node_at(&self, d: &Diagram, w: (f32, f32)) -> Option<String> {
+        let f = self.focus.as_deref();
+        d.nodes.iter().rev().find_map(|id| {
+            let p = self.ws.position(f, id)?;
+            let person = self.ws.element(id)?.kind == Kind::Person;
+            let top = if person { p.y - HEAD } else { p.y };
+            (w.0 >= p.x && w.0 <= p.x + NODE_W && w.1 >= top && w.1 <= p.y + NODE_H).then(|| id.clone())
+        })
+    }
+
+    fn handle_center(&self, id: &str) -> Option<(f32, f32)> {
+        let p = self.ws.position(self.focus.as_deref(), id)?;
+        Some(self.to_screen((p.x + NODE_W, p.y + NODE_H / 2.0)))
+    }
+
+    /// Endpoints (world space) of every edge, in diagram order. Edges that
+    /// run both ways between the same pair are pulled apart.
+    fn edge_lines(&self, d: &Diagram) -> Vec<Option<((f32, f32), (f32, f32))>> {
+        let f = self.focus.as_deref();
+        d.edges
+            .iter()
+            .map(|e| {
+                let a = self.ws.position(f, &e.source)?;
+                let b = self.ws.position(f, &e.target)?;
+                let ca = (a.x + NODE_W / 2.0, a.y + NODE_H / 2.0);
+                let cb = (b.x + NODE_W / 2.0, b.y + NODE_H / 2.0);
+                let two_way = d.edges.iter().any(|o| o.source == e.target && o.target == e.source);
+                let (dx, dy) = (cb.0 - ca.0, cb.1 - ca.1);
+                let len = (dx * dx + dy * dy).sqrt().max(1.0);
+                let off = if two_way { 16.0 } else { 0.0 };
+                let n = (-dy / len * off, dx / len * off);
+                let ca = (ca.0 + n.0, ca.1 + n.1);
+                let cb = (cb.0 + n.0, cb.1 + n.1);
+                let start = box_exit(ca, NODE_W + 10.0, NODE_H + 10.0, cb);
+                let end = box_exit(cb, NODE_W + 12.0, NODE_H + 12.0, ca);
+                Some((start, end))
+            })
+            .collect()
+    }
+
+    fn edge_at(&self, d: &Diagram, s: (f32, f32)) -> Option<String> {
+        let lines = self.edge_lines(d);
+        let z = self.zoom;
+        for (edge, line) in d.edges.iter().zip(lines).rev() {
+            let Some((a, b)) = line else { continue };
+            let (a, b) = (self.to_screen(a), self.to_screen(b));
+            let mid = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
+            let on_label = !edge.description.is_empty()
+                && (s.0 - mid.0).abs() < 85.0 * z
+                && (s.1 - mid.1).abs() < 20.0 * z;
+            if on_label || distance_to_segment(s, a, b) < 7.0 {
+                return edge.relationship_ids.first().cloned();
+            }
+        }
+        None
+    }
+
+    // ----- mouse ----------------------------------------------------------
+
+    fn mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.canvas_focus, cx);
+        let s = self.local(ev.position);
+        let w = self.to_world(s);
+        let d = self.diagram();
+
+        // The "+" handle on the hovered or selected node starts a connection.
+        let handle_owner = [self.hover.clone(), match &self.selection {
+            Selection::Element(id) => Some(id.clone()),
+            _ => None,
+        }]
+        .into_iter()
+        .flatten()
+        .find(|id| {
+            d.nodes.contains(id)
+                && self
+                    .handle_center(id)
+                    .is_some_and(|c| (c.0 - s.0).powi(2) + (c.1 - s.1).powi(2) < 13.0f32.powi(2))
+        });
+        if let Some(source) = handle_owner {
+            self.drag = Drag::Connect { source, at: s };
+            cx.notify();
+            return;
+        }
+
+        if let Some(id) = self.node_at(&d, w) {
+            let kind = self.ws.element(&id).map(|e| e.kind);
+            if ev.click_count >= 2 && kind.and_then(Kind::child_kind).is_some() {
+                self.navigate(Some(id), cx);
+                return;
+            }
+            self.select(Selection::Element(id.clone()), cx);
+            if ev.modifiers.alt || ev.modifiers.shift {
+                self.drag = Drag::Connect { source: id, at: s };
+            } else if let Some(p) = self.ws.position(self.focus.as_deref(), &id) {
+                self.drag = Drag::Move { id, grab: (w.0 - p.x, w.1 - p.y), pushed: false };
+            }
+            return;
+        }
+
+        if let Some(rel) = self.edge_at(&d, s) {
+            self.select(Selection::Relationship(rel), cx);
+            return;
+        }
+
+        self.select(Selection::None, cx);
+        self.drag = Drag::Pan { start: s, pan0: self.pan };
+    }
+
+    fn mouse_move(&mut self, ev: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let s = self.local(ev.position);
+        let w = self.to_world(s);
+        match &mut self.drag {
+            Drag::None => {
+                let d = self.ws.diagram(self.focus.as_deref());
+                let hover = self.node_at(&d, w);
+                // Keep the hover alive while the pointer sits on the handle,
+                // which pokes out past the node's edge.
+                let keep = self.hover.as_ref().is_some_and(|h| {
+                    self.handle_center(h)
+                        .is_some_and(|c| (c.0 - s.0).powi(2) + (c.1 - s.1).powi(2) < 14.0f32.powi(2))
+                });
+                if hover != self.hover && !(hover.is_none() && keep) {
+                    self.hover = hover;
+                    cx.notify();
+                }
+            }
+            Drag::Pan { start, pan0 } => {
+                self.pan = (pan0.0 + s.0 - start.0, pan0.1 + s.1 - start.1);
+                cx.notify();
+            }
+            Drag::Move { id, grab, pushed } => {
+                let id = id.clone();
+                let grab = *grab;
+                if !*pushed {
+                    *pushed = true;
+                    self.push_undo();
+                }
+                let pos = Pos::new(snap(w.0 - grab.0), snap(w.1 - grab.1));
+                self.ws.set_position(self.focus.as_deref(), &id, pos);
+                cx.notify();
+            }
+            Drag::Connect { at, .. } => {
+                *at = s;
+                let d = self.ws.diagram(self.focus.as_deref());
+                self.hover = self.node_at(&d, w);
+                cx.notify();
+            }
+        }
+    }
+
+    fn mouse_up(&mut self, ev: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let drag = std::mem::replace(&mut self.drag, Drag::None);
+        if let Drag::Connect { source, .. } = drag {
+            let w = self.to_world(self.local(ev.position));
+            let d = self.diagram();
+            if let Some(target) = self.node_at(&d, w).filter(|t| *t != source) {
+                let mut ws = self.ws.clone();
+                if let Some(rel) = ws.add_relationship(&source, &target, "Uses") {
+                    self.push_undo();
+                    self.ws = ws;
+                    self.select(Selection::Relationship(rel), cx);
+                    self.desc_input.update(cx, |i, cx| i.focus_and_select(window, cx));
+                } else {
+                    self.show_toast("Those two can't be connected: one is inside the other.", cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn scroll(&mut self, ev: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let at = self.local(ev.position);
+        let zoom_mod = ev.modifiers.control || ev.modifiers.platform;
+        match ev.delta {
+            ScrollDelta::Lines(l) if !ev.modifiers.shift => self.zoom_at(at, 1.12f32.powf(l.y), cx),
+            ScrollDelta::Lines(l) => {
+                self.pan.0 += (l.y + l.x) * 40.0;
+                cx.notify();
+            }
+            ScrollDelta::Pixels(p) if zoom_mod => {
+                self.zoom_at(at, (1.0 + f32::from(p.y) * 0.01).clamp(0.5, 1.5), cx)
+            }
+            ScrollDelta::Pixels(p) => {
+                self.pan.0 += f32::from(p.x);
+                self.pan.1 += f32::from(p.y);
+                cx.notify();
+            }
+        }
+    }
+}
+
+fn mtime(path: &std::path::Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+fn snap(v: f32) -> f32 {
+    (v / 10.0).round() * 10.0
+}
+
+fn node_colors(e: &Element) -> (u32, u32) {
+    let bg = match (e.kind, e.external) {
+        (Kind::Person, true) => EXTERNAL_PERSON,
+        (_, true) => EXTERNAL,
+        (Kind::Person, _) => PERSON,
+        (Kind::SoftwareSystem, _) => SYSTEM,
+        (Kind::Container, _) => CONTAINER,
+        (Kind::Component, _) => COMPONENT,
+    };
+    let fg = if e.kind == Kind::Component && !e.external { 0x0b2545 } else { 0xffffff };
+    (bg, fg)
+}
+
+fn type_line(e: &Element) -> String {
+    let mut s = String::new();
+    if e.external {
+        s.push_str("External ");
+    }
+    s.push_str(match (e.kind, e.shape) {
+        (Kind::Container, Shape::Database) => "Container: Database",
+        (k, _) => k.label(),
+    });
+    if !e.technology.is_empty() {
+        s.push_str(if e.shape == Shape::Database && e.kind == Kind::Container { ", " } else { ": " });
+        s.push_str(&e.technology);
+    }
+    format!("[{s}]")
+}
+
+fn shadow(z: f32, strong: bool) -> Vec<BoxShadow> {
+    vec![BoxShadow {
+        color: hsla(0.0, 0.0, 0.0, if strong { 0.55 } else { 0.38 }),
+        offset: point(px(0.0), px(8.0 * z)),
+        blur_radius: px(22.0 * z),
+        spread_radius: px(0.0),
+        inset: false,
+    }]
+}
+
+impl Editor {
+    /// Current icon plus a searchable grid of icons from every installed pack.
+    fn icon_picker(&self, current: Option<String>, cx: &mut Context<Self>) -> Div {
+        let query = self.icon_search.read(cx).content.to_string();
+        let hits = self.icons.search(&query, None, 30);
+        let total: usize = self.icons.packs.iter().map(|p| p.icons.len()).sum();
+
+        let mut header = div().flex().items_center().gap(px(10.0));
+        match current.as_deref() {
+            Some(icon) => {
+                header = header
+                    .child(match self.icon_image(Some(icon)) {
+                        Some(image) => div()
+                            .size(px(34.0))
+                            .p(px(4.0))
+                            .rounded(px(7.0))
+                            .bg(rgb_of(0xffffff))
+                            .child(img(image).size_full()),
+                        None => div()
+                            .size(px(34.0))
+                            .rounded(px(7.0))
+                            .border_1()
+                            .border_dashed()
+                            .border_color(rgb_of(BORDER_STRONG)),
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12.0))
+                            .text_color(rgb_of(TEXT))
+                            .text_ellipsis()
+                            .child(if self.icons.get(icon).is_some() {
+                                icon.to_string()
+                            } else {
+                                format!("{icon} (not installed)")
+                            }),
+                    )
+                    .child(button("icon-remove", "Remove", cx, |this, _, cx| this.set_icon(None, cx)));
+            }
+            None => {
+                header = header.child(
+                    div().text_size(px(12.0)).text_color(rgb_of(TEXT_MUTED)).child("No icon"),
+                );
+            }
+        }
+
+        let mut grid = div().flex().flex_wrap().gap(px(6.0));
+        for icon in hits {
+            let id = icon.id.clone();
+            let selected = current.as_deref() == Some(id.as_str());
+            let Some(image) = self.icon_image(Some(&id)) else { continue };
+            grid = grid.child(
+                div()
+                    .id(SharedString::from(format!("icon-{id}")))
+                    .size(px(38.0))
+                    .p(px(5.0))
+                    .rounded(px(7.0))
+                    .bg(rgb_of(0xffffff))
+                    .border_2()
+                    .border_color(if selected { rgb_of(ACCENT) } else { rgba_of(0xffffff, 0.0) })
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(rgba_of(ACCENT, 0.6)))
+                    .tooltip({
+                        let id = id.clone();
+                        move |_, cx| cx.new(|_| Tip(id.clone().into())).into()
+                    })
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_icon(Some(id.clone()), cx)))
+                    .child(img(image).size_full()),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(section_label("ICON"))
+            .child(header)
+            .child(self.icon_search.clone())
+            .child(grid)
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(rgb_of(TEXT_FAINT))
+                    .child(format!(
+                        "{total} icons in {} pack(s). Add packs with `c4 icons import`.",
+                        self.icons.packs.len()
+                    )),
+            )
+    }
+}
+
+struct Tip(SharedString);
+
+impl Render for Tip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(8.0))
+            .py(px(4.0))
+            .rounded(px(5.0))
+            .bg(rgb_of(PANEL_RAISED))
+            .border_1()
+            .border_color(rgb_of(BORDER_STRONG))
+            .text_size(px(11.0))
+            .text_color(rgb_of(TEXT))
+            .child(self.0.clone())
+    }
+}
+
+fn section_label(text: &'static str) -> Div {
+    div()
+        .text_size(px(10.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb_of(TEXT_FAINT))
+        .child(text)
+}
+
+fn button(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    cx: &mut Context<Editor>,
+    on_click: impl Fn(&mut Editor, &mut Window, &mut Context<Editor>) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id.into())
+        .flex()
+        .items_center()
+        .justify_center()
+        .h(px(30.0))
+        .px(px(11.0))
+        .rounded(px(7.0))
+        .text_size(px(12.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb_of(TEXT))
+        .bg(rgb_of(PANEL_RAISED))
+        .border_1()
+        .border_color(rgb_of(BORDER))
+        .cursor_pointer()
+        .hover(|s| s.bg(shade(PANEL_RAISED, 0.08)).border_color(rgb_of(BORDER_STRONG)))
+        .active(|s| s.opacity(0.85))
+        .child(label.into())
+        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| on_click(this, window, cx)))
+}
+
+fn swatch(kind: Kind, external: bool, shape: Shape, s: f32) -> Div {
+    let color = match (kind, external) {
+        (Kind::Person, true) => EXTERNAL_PERSON,
+        (_, true) => EXTERNAL,
+        (Kind::Person, _) => PERSON,
+        (Kind::SoftwareSystem, _) => SYSTEM,
+        (Kind::Container, _) => CONTAINER,
+        (Kind::Component, _) => COMPONENT,
+    };
+    let base = div().flex_none().bg(rgb_of(color)).border_1().border_color(shade(color, 0.25));
+    match (kind, shape) {
+        (Kind::Person, _) => base.size(px(s)).rounded_full(),
+        (_, Shape::Database) => base.w(px(s)).h(px(s)).rounded_t(px(s / 2.0)).rounded_b(px(s / 3.0)),
+        _ => base.size(px(s)).rounded(px(s / 4.0)),
+    }
+}
+
+impl Render for Editor {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let d = self.diagram();
+        self.ws.ensure_layout(&d);
+        let wanted: Vec<String> = d
+            .nodes
+            .iter()
+            .filter_map(|id| self.ws.element(id).and_then(|e| e.icon.clone()))
+            .chain(match &self.selection {
+                Selection::Element(id) => {
+                    let query = self.icon_search.read(cx).content.to_string();
+                    let mut ids: Vec<String> = self.icons.search(&query, None, 30).iter().map(|i| i.id.clone()).collect();
+                    ids.extend(self.ws.element(id).and_then(|e| e.icon.clone()));
+                    ids
+                }
+                _ => vec![],
+            })
+            .collect();
+        self.warm_icons(wanted.iter().map(String::as_str));
+        if self.needs_fit {
+            let size = self.canvas_size(window);
+            self.fit(&d, size);
+            self.needs_fit = false;
+        }
+        window.set_window_title(&format!(
+            "{}{} — C4 Studio",
+            if self.dirty { "• " } else { "" },
+            self.ws.name
+        ));
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb_of(APP_BG))
+            .text_color(rgb_of(TEXT))
+            .font_family("Inter")
+            .text_size(px(13.0))
+            .on_action(cx.listener(Self::undo))
+            .on_action(cx.listener(Self::redo))
+            .on_action(cx.listener(Self::save))
+            .on_action(cx.listener(Self::save_as))
+            .on_action(cx.listener(Self::open))
+            .on_action(cx.listener(Self::new_workspace))
+            .on_action(cx.listener(Self::export_dsl))
+            .on_action(cx.listener(Self::cancel))
+            .on_action(cx.listener(Self::commit))
+            .on_action(cx.listener(Self::fit_view))
+            .on_action(cx.listener(Self::zoom_in))
+            .on_action(cx.listener(Self::zoom_out))
+            .child(self.render_topbar(cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.render_sidebar(cx))
+                    .child(self.render_canvas(&d, cx))
+                    .child(self.render_inspector(&d, cx)),
+            )
+    }
+}
+
+impl Editor {
+    fn level(&self) -> (&'static str, &'static str) {
+        match self.focus.as_ref().and_then(|f| self.ws.element(f)).map(|e| e.kind) {
+            None => ("Level 1", "System Context"),
+            Some(Kind::SoftwareSystem) => ("Level 2", "Containers"),
+            Some(_) => ("Level 3", "Components"),
+        }
+    }
+
+    fn render_topbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut crumbs: Vec<(Option<String>, String)> = vec![(None, "Landscape".into())];
+        if let Some(f) = &self.focus {
+            for id in self.ws.chain(f) {
+                crumbs.push((Some(id.clone()), self.ws.name_of(&id)));
+            }
+        }
+        let last = crumbs.len() - 1;
+        let (level, level_name) = self.level();
+
+        let mut trail = div().flex().items_center().gap(px(4.0)).min_w_0();
+        for (i, (target, label)) in crumbs.into_iter().enumerate() {
+            if i > 0 {
+                trail = trail.child(div().text_color(rgb_of(TEXT_FAINT)).child("/"));
+            }
+            let current = i == last;
+            trail = trail.child(
+                div()
+                    .id(SharedString::from(format!("crumb-{i}")))
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .rounded(px(6.0))
+                    .text_size(px(13.5))
+                    .font_weight(if current { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                    .text_color(rgb_of(if current { TEXT } else { TEXT_MUTED }))
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb_of(PANEL_RAISED)))
+                    .child(label)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.navigate(target.clone(), cx))),
+            );
+        }
+
+        div()
+            .flex_none()
+            .h(px(TOPBAR_H))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .px(px(14.0))
+            .bg(rgb_of(PANEL))
+            .border_b_1()
+            .border_color(rgb_of(BORDER))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .px(px(9.0))
+                            .py(px(3.0))
+                            .rounded(px(999.0))
+                            .bg(rgba_of(ACCENT, 0.12))
+                            .border_1()
+                            .border_color(rgba_of(ACCENT, 0.35))
+                            .text_size(px(11.5))
+                            .child(div().font_weight(FontWeight::BOLD).text_color(rgb_of(ACCENT)).child(level))
+                            .child(div().text_color(rgb_of(TEXT)).child(level_name)),
+                    )
+                    .child(trail),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(button("undo", "Undo", cx, |this, w, cx| this.undo(&Undo, w, cx)))
+                    .child(button("redo", "Redo", cx, |this, w, cx| this.redo(&Redo, w, cx)))
+                    .child(button("fit", "Fit", cx, |this, w, cx| this.fit_view(&FitView, w, cx)))
+                    .child(div().w(px(1.0)).h(px(20.0)).mx(px(4.0)).bg(rgb_of(BORDER)))
+                    .child(button("new", "New", cx, |this, w, cx| this.new_workspace(&NewWorkspace, w, cx)))
+                    .child(button("open", "Open…", cx, |this, w, cx| this.open(&Open, w, cx)))
+                    .child(button("save", "Save", cx, |this, w, cx| this.save(&Save, w, cx)))
+                    .child(
+                        button("export", "Export DSL", cx, |this, w, cx| this.export_dsl(&ExportDsl, w, cx))
+                            .bg(rgba_of(ACCENT, 0.16))
+                            .border_color(rgba_of(ACCENT, 0.45)),
+                    ),
+            )
+    }
+
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let focus_kind = self.focus.as_ref().and_then(|f| self.ws.element(f)).map(|e| e.kind);
+        let palette: Vec<(Kind, bool, Shape, &str, &str)> = match focus_kind {
+            None => vec![
+                (Kind::Person, false, Shape::Box, "Person", "A user or role"),
+                (Kind::SoftwareSystem, false, Shape::Box, "Software System", "Something you build"),
+                (Kind::SoftwareSystem, true, Shape::Box, "External System", "Something you depend on"),
+                (Kind::Person, true, Shape::Box, "External Person", "Someone outside the org"),
+            ],
+            Some(Kind::SoftwareSystem) => vec![
+                (Kind::Container, false, Shape::Box, "Container", "App, service or function"),
+                (Kind::Container, false, Shape::Database, "Database", "A data store"),
+                (Kind::Person, false, Shape::Box, "Person", "A user or role"),
+                (Kind::SoftwareSystem, true, Shape::Box, "External System", "Something you depend on"),
+            ],
+            Some(_) => vec![
+                (Kind::Component, false, Shape::Box, "Component", "A module inside it"),
+                (Kind::Person, false, Shape::Box, "Person", "A user or role"),
+                (Kind::SoftwareSystem, true, Shape::Box, "External System", "Something you depend on"),
+            ],
+        };
+
+        let mut items = div().flex().flex_col().gap(px(4.0));
+        for (i, (kind, external, shape, label, hint)) in palette.into_iter().enumerate() {
+            items = items.child(
+                div()
+                    .id(SharedString::from(format!("add-{i}")))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(rgb_of(BORDER))
+                    .bg(rgb_of(PANEL_RAISED))
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(rgba_of(ACCENT, 0.6)).bg(shade(PANEL_RAISED, 0.05)))
+                    .active(|s| s.opacity(0.8))
+                    .child(swatch(kind, external, shape, 18.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .child(div().font_weight(FontWeight::MEDIUM).child(label))
+                            .child(div().text_size(px(11.5)).text_color(rgb_of(TEXT_MUTED)).child(hint)),
+                    )
+                    .child(div().ml_auto().text_color(rgb_of(TEXT_FAINT)).text_size(px(16.0)).child("+"))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.add_element(kind, external, shape, window, cx)
+                    })),
+            );
+        }
+
+        // The model tree, depth first.
+        let mut rows = vec![];
+        fn walk(ws: &Workspace, parent: Option<&str>, depth: usize, out: &mut Vec<(String, usize)>) {
+            let mut kids: Vec<&Element> = ws.children(parent).collect();
+            kids.sort_by_key(|e| (e.kind as u8, e.external, e.name.to_lowercase()));
+            for e in kids {
+                out.push((e.id.clone(), depth));
+                walk(ws, Some(&e.id), depth + 1, out);
+            }
+        }
+        walk(&self.ws, None, 0, &mut rows);
+
+        let selected = match &self.selection {
+            Selection::Element(id) => Some(id.clone()),
+            _ => None,
+        };
+        let mut tree = div().flex().flex_col().gap(px(1.0));
+        for (id, depth) in rows {
+            let Some(e) = self.ws.element(&id) else { continue };
+            let is_sel = selected.as_deref() == Some(id.as_str());
+            let is_focus = self.focus.as_deref() == Some(id.as_str());
+            let target = id.clone();
+            tree = tree.child(
+                div()
+                    .id(SharedString::from(format!("tree-{id}")))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .pl(px(8.0 + depth as f32 * 14.0))
+                    .pr(px(8.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .when(is_sel, |s| s.bg(rgba_of(ACCENT, 0.16)))
+                    .when(!is_sel, |s| s.hover(|s| s.bg(rgb_of(PANEL_RAISED))))
+                    .child(swatch(e.kind, e.external, e.shape, 10.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.5))
+                            .font_weight(if is_focus { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                            .text_color(rgb_of(if is_sel || is_focus { TEXT } else { TEXT_MUTED }))
+                            .child(e.name.clone()),
+                    )
+                    .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                        if ev.click_count() >= 2
+                            && this.ws.element(&target).and_then(|e| e.kind.child_kind()).is_some()
+                        {
+                            this.navigate(Some(target.clone()), cx);
+                        } else {
+                            this.reveal(&target, cx);
+                        }
+                    })),
+            );
+        }
+
+        div()
+            .flex_none()
+            .w(px(SIDEBAR_W))
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(rgb_of(PANEL))
+            .border_r_1()
+            .border_color(rgb_of(BORDER))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .px(px(16.0))
+                    .pt(px(16.0))
+                    .pb(px(14.0))
+                    .child(
+                        // The four C4 element colours as the mark.
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .w(px(22.0))
+                            .gap(px(2.0))
+                            .children([PERSON, SYSTEM, CONTAINER, COMPONENT].map(|c| {
+                                div().size(px(10.0)).rounded(px(3.0)).bg(rgb_of(c))
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(div().text_size(px(15.0)).font_weight(FontWeight::BOLD).child("C4 Studio"))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb_of(TEXT_FAINT))
+                                    .child("Software architecture diagrams"),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .px(px(12.0))
+                    .pb(px(14.0))
+                    .child(div().px(px(4.0)).child(section_label("ADD TO THIS DIAGRAM")))
+                    .child(items),
+            )
+            .child(div().h(px(1.0)).mx(px(12.0)).bg(rgb_of(BORDER)))
+            .child(
+                div()
+                    .px(px(16.0))
+                    .pt(px(12.0))
+                    .pb(px(6.0))
+                    .flex()
+                    .justify_between()
+                    .child(section_label("MODEL"))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(rgb_of(TEXT_FAINT))
+                            .child(format!("{} elements", self.ws.elements.len())),
+                    ),
+            )
+            .child(
+                div()
+                    .id("tree")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px(px(8.0))
+                    .pb(px(12.0))
+                    .child(tree),
+            )
+    }
+
+    fn render_canvas(&self, d: &Diagram, cx: &mut Context<Self>) -> impl IntoElement {
+        let z = self.zoom;
+        let f = self.focus.as_deref();
+        let selected_el = match &self.selection {
+            Selection::Element(id) => Some(id.clone()),
+            _ => None,
+        };
+        let selected_rel = match &self.selection {
+            Selection::Relationship(id) => Some(id.clone()),
+            _ => None,
+        };
+        let connecting = matches!(self.drag, Drag::Connect { .. });
+        let dragging = !matches!(self.drag, Drag::None);
+
+        // Screen positions of nodes.
+        let nodes: Vec<(String, f32, f32)> = d
+            .nodes
+            .iter()
+            .filter_map(|id| {
+                let p = self.ws.position(f, id)?;
+                let s = self.to_screen((p.x, p.y));
+                Some((id.clone(), s.0, s.1))
+            })
+            .collect();
+
+        // Edges in screen space.
+        struct EdgePaint {
+            a: (f32, f32),
+            b: (f32, f32),
+            selected: bool,
+        }
+        let lines = self.edge_lines(d);
+        let mut edge_paints = vec![];
+        let mut labels = vec![];
+        for (edge, line) in d.edges.iter().zip(lines) {
+            let Some((a, b)) = line else { continue };
+            let (a, b) = (self.to_screen(a), self.to_screen(b));
+            let selected = selected_rel.as_ref().is_some_and(|r| edge.relationship_ids.contains(r));
+            edge_paints.push(EdgePaint { a, b, selected });
+            labels.push((((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0), edge.clone(), selected));
+        }
+
+        // Database bodies are painted, since a div can't be a cylinder.
+        let mut cylinders = vec![];
+        for (id, x, y) in &nodes {
+            let Some(e) = self.ws.element(id) else { continue };
+            if e.shape == Shape::Database && e.kind != Kind::Person {
+                let (bg, _) = node_colors(e);
+                let ring = if selected_el.as_deref() == Some(id.as_str()) {
+                    Some(SELECT)
+                } else if self.hover.as_deref() == Some(id.as_str()) && !(dragging && !connecting) {
+                    Some(ACCENT)
+                } else {
+                    None
+                };
+                cylinders.push((*x, *y, bg, ring));
+            }
+        }
+
+        let preview = match &self.drag {
+            Drag::Connect { source, at } => self
+                .ws
+                .position(f, source)
+                .map(|p| (self.to_screen((p.x + NODE_W / 2.0, p.y + NODE_H / 2.0)), *at)),
+            _ => None,
+        };
+
+        let pan = self.pan;
+        let origin = self.origin.clone();
+        let paint = canvas(
+            move |bounds, _, _| {
+                origin.set((f32::from(bounds.origin.x), f32::from(bounds.origin.y)));
+            },
+            move |bounds, _, window, _| {
+                let o = bounds.origin;
+                let pt = |x: f32, y: f32| point(o.x + px(x), o.y + px(y));
+                let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+
+                // Dot grid.
+                let mut step = 24.0 * z;
+                while step < 12.0 {
+                    step *= 2.0;
+                }
+                let r = (1.6 * z.sqrt()).clamp(1.0, 2.2);
+                let mut x = pan.0.rem_euclid(step);
+                while x < w {
+                    let mut y = pan.1.rem_euclid(step);
+                    while y < h {
+                        window.paint_quad(
+                            fill(gpui::Bounds::new(pt(x - r / 2.0, y - r / 2.0), size(px(r), px(r))), rgb_of(GRID_DOT))
+                                .corner_radii(px(r / 2.0)),
+                        );
+                        y += step;
+                    }
+                    x += step;
+                }
+
+                // Relationships: dashed line plus a filled arrowhead.
+                let az = z.clamp(0.6, 1.3);
+                for e in &edge_paints {
+                    let color = if e.selected { rgb_of(SELECT) } else { rgb_of(EDGE) };
+                    let (dx, dy) = (e.b.0 - e.a.0, e.b.1 - e.a.1);
+                    let len = (dx * dx + dy * dy).sqrt();
+                    if len < 2.0 {
+                        continue;
+                    }
+                    let (ux, uy) = (dx / len, dy / len);
+                    let head = 12.0 * az;
+                    let end = (e.b.0 - ux * head * 0.8, e.b.1 - uy * head * 0.8);
+                    let mut line = PathBuilder::stroke(px(if e.selected { 2.4 } else { 1.6 }))
+                        .dash_array(&[px(7.0 * az), px(5.0 * az)]);
+                    line.move_to(pt(e.a.0, e.a.1));
+                    line.line_to(pt(end.0, end.1));
+                    if let Ok(path) = line.build() {
+                        window.paint_path(path, color);
+                    }
+                    let (nx, ny) = (-uy, ux);
+                    let half = 5.5 * az;
+                    let mut tip = PathBuilder::fill();
+                    tip.move_to(pt(e.b.0, e.b.1));
+                    tip.line_to(pt(e.b.0 - ux * head + nx * half, e.b.1 - uy * head + ny * half));
+                    tip.line_to(pt(e.b.0 - ux * head - nx * half, e.b.1 - uy * head - ny * half));
+                    tip.close();
+                    if let Ok(path) = tip.build() {
+                        window.paint_path(path, color);
+                    }
+                }
+
+                // Database cylinders.
+                for (x, y, bg, ring) in &cylinders {
+                    let (cw, ch) = (NODE_W * z, NODE_H * z);
+                    let ry = CAP * z;
+                    let rx = cw / 2.0;
+                    let body = |b: &mut PathBuilder| {
+                        b.move_to(pt(*x, y + ry));
+                        b.line_to(pt(*x, y + ch - ry));
+                        b.arc_to(point(px(rx), px(ry)), px(0.0), false, false, pt(x + cw, y + ch - ry));
+                        b.line_to(pt(x + cw, y + ry));
+                        b.arc_to(point(px(rx), px(ry)), px(0.0), false, false, pt(*x, y + ry));
+                        b.close();
+                    };
+                    let mut b = PathBuilder::fill();
+                    body(&mut b);
+                    if let Ok(path) = b.build() {
+                        window.paint_path(path, rgb_of(*bg));
+                    }
+                    let ellipse = |b: &mut PathBuilder| {
+                        b.move_to(pt(*x, y + ry));
+                        b.arc_to(point(px(rx), px(ry)), px(0.0), false, true, pt(x + cw, y + ry));
+                        b.arc_to(point(px(rx), px(ry)), px(0.0), false, true, pt(*x, y + ry));
+                        b.close();
+                    };
+                    let mut cap = PathBuilder::fill();
+                    ellipse(&mut cap);
+                    if let Ok(path) = cap.build() {
+                        window.paint_path(path, shade(*bg, 0.18));
+                    }
+                    let stroke_color = match ring {
+                        Some(c) => rgb_of(*c),
+                        None => shade(*bg, 0.3),
+                    };
+                    let width = if ring.is_some() { 2.0 } else { 1.0 };
+                    let mut s = PathBuilder::stroke(px(width));
+                    body(&mut s);
+                    if let Ok(path) = s.build() {
+                        window.paint_path(path, stroke_color);
+                    }
+                    let mut s = PathBuilder::stroke(px(width));
+                    ellipse(&mut s);
+                    if let Ok(path) = s.build() {
+                        window.paint_path(path, stroke_color);
+                    }
+                }
+
+                // Connection being drawn.
+                if let Some((a, b)) = preview {
+                    let mut line = PathBuilder::stroke(px(2.0)).dash_array(&[px(6.0), px(4.0)]);
+                    line.move_to(pt(a.0, a.1));
+                    line.line_to(pt(b.0, b.1));
+                    if let Ok(path) = line.build() {
+                        window.paint_path(path, rgb_of(ACCENT));
+                    }
+                }
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
+
+        let mut root = div()
+            .id("canvas")
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_hidden()
+            .bg(rgb_of(CANVAS))
+            .key_context("Canvas")
+            .track_focus(&self.canvas_focus)
+            .cursor(match self.drag {
+                Drag::Pan { .. } => gpui::CursorStyle::ClosedHand,
+                Drag::Connect { .. } => gpui::CursorStyle::Crosshair,
+                _ => gpui::CursorStyle::Arrow,
+            })
+            .on_action(cx.listener(Self::delete_selection))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
+            .on_mouse_move(cx.listener(Self::mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
+            .on_scroll(cx.listener(Self::scroll));
+
+        // Boundary around the focus element's insides.
+        if let Some(focus_el) = f.and_then(|id| self.ws.element(id)) {
+            let inner: Vec<&(String, f32, f32)> = nodes.iter().filter(|(id, _, _)| d.inner.contains(id)).collect();
+            let (x0, y0, x1, y1) = if inner.is_empty() {
+                let c = self.to_screen((NODE_W / 2.0, NODE_H / 2.0));
+                (c.0 - 220.0 * z, c.1 - 140.0 * z, c.0 + 220.0 * z, c.1 + 140.0 * z)
+            } else {
+                let mut b = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+                for (id, x, y) in &inner {
+                    let head = if self.ws.element(id).is_some_and(|e| e.kind == Kind::Person) { HEAD * z } else { 0.0 };
+                    b = (b.0.min(*x), b.1.min(*y - head), b.2.max(x + NODE_W * z), b.3.max(y + NODE_H * z));
+                }
+                (b.0 - 36.0 * z, b.1 - 58.0 * z, b.2 + 36.0 * z, b.3 + 36.0 * z)
+            };
+            root = root.child(
+                div()
+                    .absolute()
+                    .left(px(x0))
+                    .top(px(y0))
+                    .w(px(x1 - x0))
+                    .h(px(y1 - y0))
+                    .rounded(px(16.0 * z))
+                    .border_2()
+                    .border_dashed()
+                    .border_color(rgba_of(0x8fa3c4, 0.45))
+                    .bg(rgba_of(0x5aa9ff, 0.035))
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(16.0 * z))
+                            .top(px(12.0 * z))
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_size(px(15.0 * z))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb_of(TEXT))
+                                    .child(focus_el.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0 * z))
+                                    .text_color(rgb_of(TEXT_MUTED))
+                                    .child(type_line(focus_el)),
+                            ),
+                    ),
+            );
+        }
+
+        root = root.child(paint);
+
+        for (id, x, y) in &nodes {
+            if let Some(e) = self.ws.element(id) {
+                let selected = selected_el.as_deref() == Some(id.as_str());
+                let hovered = self.hover.as_deref() == Some(id.as_str());
+                root = root.child(self.render_node(e, *x, *y, z, selected, hovered, connecting));
+            }
+        }
+
+        for ((mx, my), edge, selected) in labels {
+            if edge.description.is_empty() && edge.technology.is_empty() {
+                continue;
+            }
+            let w = 190.0 * z;
+            root = root.child(
+                div()
+                    .absolute()
+                    .left(px(mx - w / 2.0))
+                    .top(px(my - 16.0 * z))
+                    .w(px(w))
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .px(px(7.0 * z))
+                            .py(px(3.0 * z))
+                            .rounded(px(6.0 * z))
+                            .bg(rgba_of(CANVAS, 0.92))
+                            .border_1()
+                            .border_color(if selected { rgb_of(SELECT) } else { rgba_of(EDGE, 0.0) })
+                            .when(!edge.description.is_empty(), |s| {
+                                s.child(
+                                    div()
+                                        .text_size(px(12.0 * z))
+                                        .text_color(rgb_of(TEXT))
+                                        .text_center()
+                                        .line_clamp(2)
+                        .text_ellipsis()
+                                        .child(edge.description.clone()),
+                                )
+                            })
+                            .when(!edge.technology.is_empty(), |s| {
+                                s.child(
+                                    div()
+                                        .text_size(px(10.5 * z))
+                                        .text_color(rgb_of(TEXT_MUTED))
+                                        .child(format!("[{}]", edge.technology)),
+                                )
+                            }),
+                    ),
+            );
+        }
+
+        // "+" connect handle.
+        if !dragging {
+            let owners = [self.hover.clone(), selected_el.clone()];
+            for owner in owners.iter().flatten() {
+                if d.nodes.contains(owner)
+                    && let Some(c) = self.handle_center(owner)
+                {
+                    root = root.child(
+                        div()
+                            .absolute()
+                            .left(px(c.0 - 10.0))
+                            .top(px(c.1 - 10.0))
+                            .size(px(20.0))
+                            .rounded_full()
+                            .bg(rgb_of(ACCENT))
+                            .border_2()
+                            .border_color(rgb_of(CANVAS))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(14.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb_of(0x08111f))
+                            .child("+"),
+                    );
+                    break;
+                }
+            }
+        }
+
+        // Empty state.
+        if d.nodes.is_empty() {
+            let (title, hint) = match f.and_then(|id| self.ws.element(id)) {
+                None => ("Start your model", "Add a person or a software system from the left panel."),
+                Some(e) if e.kind == Kind::SoftwareSystem => {
+                    ("No containers yet", "Add the apps, services and databases this system is made of.")
+                }
+                Some(_) => ("No components yet", "Add the main modules inside this container."),
+            };
+            root = root.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.0))
+                    .child(div().text_size(px(17.0)).font_weight(FontWeight::SEMIBOLD).child(title))
+                    .child(div().text_color(rgb_of(TEXT_MUTED)).child(hint)),
+            );
+        }
+
+        // Status strip.
+        root = root.child(
+            div()
+                .absolute()
+                .left(px(14.0))
+                .bottom(px(12.0))
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .text_size(px(11.5))
+                .text_color(rgb_of(TEXT_FAINT))
+                .child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded(px(6.0))
+                        .bg(rgb_of(PANEL))
+                        .border_1()
+                        .border_color(rgb_of(BORDER))
+                        .text_color(rgb_of(TEXT_MUTED))
+                        .child(format!("{:.0}%", z * 100.0)),
+                )
+                .child("Drag the background to pan · Scroll to zoom · Double-click a box to open it · Drag + to connect"),
+        );
+
+        if let Some(msg) = &self.toast {
+            root = root.child(
+                div().absolute().bottom(px(44.0)).left_0().w_full().flex().justify_center().child(
+                    div()
+                        .px(px(14.0))
+                        .py(px(8.0))
+                        .rounded(px(8.0))
+                        .bg(rgb_of(PANEL_RAISED))
+                        .border_1()
+                        .border_color(rgb_of(BORDER_STRONG))
+                        .shadow(shadow(1.0, true))
+                        .child(msg.clone()),
+                ),
+            );
+        }
+
+        root
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_node(&self, e: &Element, x: f32, y: f32, z: f32, selected: bool, hovered: bool, connecting: bool) -> AnyElement {
+        let (bg, fg) = node_colors(e);
+        let (w, h) = (NODE_W * z, NODE_H * z);
+        let ring = if selected {
+            Some(rgb_of(SELECT))
+        } else if hovered && (connecting || matches!(self.drag, Drag::None)) {
+            Some(rgb_of(ACCENT))
+        } else {
+            None
+        };
+        let children = self.ws.child_count(&e.id);
+        let child_kind = e.kind.child_kind();
+
+        let content = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(4.0 * z))
+            .px(px(14.0 * z))
+            .text_color(rgb_of(fg))
+            .when_some(self.icon_image(e.icon.as_deref()), |s, image| {
+                s.child(
+                    div()
+                        .flex_none()
+                        .size(px(30.0 * z))
+                        .p(px(3.0 * z))
+                        .rounded(px(7.0 * z))
+                        .bg(rgb_of(0xffffff))
+                        .child(img(image).size_full()),
+                )
+            })
+            .child(
+                div()
+                    .text_size(px(15.0 * z))
+                    .line_height(px(19.0 * z))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_center()
+                    .line_clamp(2)
+                        .text_ellipsis()
+                    .child(e.name.clone()),
+            )
+            .child(
+                div()
+                    .text_size(px(10.5 * z))
+                    .line_height(px(13.0 * z))
+                    .opacity(0.78)
+                    .text_center()
+                    .line_clamp(1)
+                        .text_ellipsis()
+                    .child(type_line(e)),
+            )
+            .when(!e.description.is_empty(), |s| {
+                s.child(
+                    div()
+                        .mt(px(2.0 * z))
+                        .text_size(px(11.5 * z))
+                        .line_height(px(15.0 * z))
+                        .opacity(0.92)
+                        .text_center()
+                        .line_clamp(if children > 0 || e.icon.is_some() { 2 } else { 3 })
+                        .text_ellipsis()
+                        .child(e.description.clone()),
+                )
+            })
+            .when(children > 0, |s| {
+                let kind = child_kind.map(|k| k.plural()).unwrap_or("items");
+                s.child(
+                    div()
+                        .mt(px(3.0 * z))
+                        .px(px(7.0 * z))
+                        .py(px(1.0 * z))
+                        .rounded(px(999.0))
+                        .bg(rgba_of(0x000000, 0.2))
+                        .text_size(px(10.0 * z))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(format!("{children} {kind}  ›")),
+                )
+            });
+
+        match (e.kind, e.shape) {
+            (Kind::Person, _) => {
+                let head = 64.0 * z;
+                let border = ring.unwrap_or(shade(bg, 0.25));
+                let bw = if ring.is_some() { 2.0 } else { 1.0 };
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y - HEAD * z))
+                    .w(px(w))
+                    .h(px(h + HEAD * z))
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px((w - head) / 2.0))
+                            .top_0()
+                            .size(px(head))
+                            .rounded_full()
+                            .bg(shade(bg, 0.06))
+                            .border(px(bw))
+                            .border_color(border)
+                            .shadow(shadow(z, selected)),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top(px(HEAD * z))
+                            .w(px(w))
+                            .h(px(h))
+                            .rounded(px(34.0 * z))
+                            .bg(rgb_of(bg))
+                            .border(px(bw))
+                            .border_color(border)
+                            .shadow(shadow(z, selected))
+                            .child(content),
+                    )
+                    .into_any_element()
+            }
+            (_, Shape::Database) => div()
+                .absolute()
+                .left(px(x))
+                .top(px(y))
+                .w(px(w))
+                .h(px(h))
+                .pt(px(CAP * 2.0 * z - 4.0 * z))
+                .child(content)
+                .into_any_element(),
+            _ => {
+                let radius = match e.kind {
+                    Kind::SoftwareSystem => 12.0,
+                    Kind::Container => 10.0,
+                    _ => 8.0,
+                };
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(w))
+                    .h(px(h))
+                    .rounded(px(radius * z))
+                    .bg(rgb_of(bg))
+                    .border(px(if ring.is_some() { 2.0 } else { 1.0 }))
+                    .border_color(ring.unwrap_or(shade(bg, 0.25)))
+                    .when(e.external, |s| s.border_dashed())
+                    .shadow(shadow(z, selected))
+                    .child(content)
+                    .into_any_element()
+            }
+        }
+    }
+
+    fn render_inspector(&self, d: &Diagram, cx: &mut Context<Self>) -> impl IntoElement {
+        let field = |label: &'static str, input: Entity<TextInput>| {
+            div().flex().flex_col().gap(px(6.0)).child(section_label(label)).child(input)
+        };
+
+        let body: AnyElement = match &self.selection {
+            Selection::Element(id) => match self.ws.element(id) {
+                Some(e) => self.inspect_element(e, d, field, cx).into_any_element(),
+                None => div().into_any_element(),
+            },
+            Selection::Relationship(id) => match self.ws.relationship(id) {
+                Some(r) => {
+                    let (src, tgt) = (r.source.clone(), r.target.clone());
+                    let rid = r.id.clone();
+                    let drawn_as = d.edges.iter().find(|e| e.relationship_ids.contains(&rid));
+                    let note = drawn_as.filter(|e| e.implied).map(|e| {
+                        format!(
+                            "Shown here between {} and {}, because they contain the elements this relationship connects.",
+                            self.ws.name_of(&e.source),
+                            self.ws.name_of(&e.target)
+                        )
+                    });
+                    let endpoint = |id: String, role: &'static str, cx: &mut Context<Self>| {
+                        let e = self.ws.element(&id).cloned();
+                        div()
+                            .id(SharedString::from(format!("ep-{role}")))
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .p(px(10.0))
+                            .rounded(px(8.0))
+                            .bg(rgb_of(PANEL_RAISED))
+                            .border_1()
+                            .border_color(rgb_of(BORDER))
+                            .cursor_pointer()
+                            .hover(|s| s.border_color(rgba_of(ACCENT, 0.6)))
+                            .when_some(e.clone(), |s, e| s.child(swatch(e.kind, e.external, e.shape, 14.0)))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .min_w_0()
+                                    .child(div().text_size(px(10.5)).text_color(rgb_of(TEXT_FAINT)).child(role))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(e.map(|e| e.name).unwrap_or_default()),
+                                    ),
+                            )
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.reveal(&id, cx)))
+                    };
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(16.0))
+                        .child(self.inspector_header("Relationship", None))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .child(endpoint(src, "FROM", cx))
+                                .child(div().pl(px(16.0)).text_color(rgb_of(TEXT_FAINT)).child("↓"))
+                                .child(endpoint(tgt, "TO", cx)),
+                        )
+                        .child(field("DESCRIPTION", self.desc_input.clone()))
+                        .child(field("TECHNOLOGY / PROTOCOL", self.tech_input.clone()))
+                        .when_some(note, |s, note| {
+                            s.child(
+                                div()
+                                    .p(px(10.0))
+                                    .rounded(px(8.0))
+                                    .bg(rgba_of(ACCENT, 0.08))
+                                    .text_size(px(12.0))
+                                    .text_color(rgb_of(TEXT_MUTED))
+                                    .child(note),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(8.0))
+                                .child(button("reverse", "Reverse direction", cx, move |this, _, cx| {
+                                    this.push_undo();
+                                    if let Some(r) = this.ws.relationship_mut(&rid) {
+                                        std::mem::swap(&mut r.source, &mut r.target);
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(
+                                    button("delete-rel", "Delete", cx, |this, w, cx| {
+                                        this.delete_selection(&DeleteSelection, w, cx)
+                                    })
+                                    .text_color(rgb_of(DANGER)),
+                                ),
+                        )
+                        .into_any_element()
+                }
+                None => div().into_any_element(),
+            },
+            Selection::None => {
+                let (level, level_name) = self.level();
+                let mut counts = div().flex().flex_col().gap(px(6.0));
+                for (kind, n) in self.ws.counts() {
+                    counts = counts.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(swatch(kind, false, Shape::Box, 12.0))
+                            .child(div().flex_1().text_color(rgb_of(TEXT_MUTED)).child(kind.label()))
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child(n.to_string())),
+                    );
+                }
+                let shortcuts = [
+                    ("Open a system or container", "Double-click"),
+                    ("Connect two elements", "Drag +  or Shift-drag"),
+                    ("Go up a level", "Esc"),
+                    ("Delete selection", "Del"),
+                    ("Undo / Redo", "Ctrl Z / Ctrl Shift Z"),
+                    ("Save / Open", "Ctrl S / Ctrl O"),
+                    ("Fit to screen", "Ctrl 0"),
+                ];
+                let mut keys = div().flex().flex_col().gap(px(7.0));
+                for (what, key) in shortcuts {
+                    keys = keys.child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .text_size(px(12.0))
+                            .child(div().text_color(rgb_of(TEXT_MUTED)).child(what))
+                            .child(div().text_color(rgb_of(TEXT_FAINT)).whitespace_nowrap().child(key)),
+                    );
+                }
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(16.0))
+                    .child(self.inspector_header("Workspace", None))
+                    .child(field("NAME", self.name_input.clone()))
+                    .child(field("DESCRIPTION", self.desc_input.clone()))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .p(px(12.0))
+                            .rounded(px(10.0))
+                            .bg(rgb_of(PANEL_RAISED))
+                            .border_1()
+                            .border_color(rgb_of(BORDER))
+                            .child(section_label("IN THIS MODEL"))
+                            .child(counts)
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(rgb_of(TEXT_FAINT))
+                                    .child(format!(
+                                        "{} relationships · viewing {level}, {level_name}",
+                                        self.ws.relationships.len()
+                                    )),
+                            ),
+                    )
+                    .child(div().flex().flex_col().gap(px(10.0)).child(section_label("SHORTCUTS")).child(keys))
+                    .into_any_element()
+            }
+        };
+
+        div()
+            .id("inspector")
+            .flex_none()
+            .w(px(INSPECTOR_W))
+            .h_full()
+            .overflow_y_scroll()
+            .bg(rgb_of(PANEL))
+            .border_l_1()
+            .border_color(rgb_of(BORDER))
+            .p(px(16.0))
+            .child(body)
+    }
+
+    fn inspector_header(&self, title: &str, el: Option<&Element>) -> impl IntoElement {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .when_some(el, |s, e| s.child(swatch(e.kind, e.external, e.shape, 16.0)))
+            .child(div().text_size(px(16.0)).font_weight(FontWeight::SEMIBOLD).child(title.to_string()))
+            .when(el.is_some_and(|e| e.external), |s| {
+                s.child(
+                    div()
+                        .px(px(7.0))
+                        .py(px(1.0))
+                        .rounded(px(999.0))
+                        .bg(rgba_of(EXTERNAL, 0.35))
+                        .text_size(px(11.0))
+                        .text_color(rgb_of(TEXT_MUTED))
+                        .child("External"),
+                )
+            })
+    }
+
+    fn inspect_element(
+        &self,
+        e: &Element,
+        d: &Diagram,
+        field: impl Fn(&'static str, Entity<TextInput>) -> Div,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let id = e.id.clone();
+        let kind = e.kind;
+
+        let toggle = |label: &'static str, on: bool, key: &'static str, cx: &mut Context<Self>, f: Box<dyn Fn(&mut Element)>| {
+            let id = id.clone();
+            div()
+                .id(key)
+                .flex()
+                .items_center()
+                .justify_between()
+                .cursor_pointer()
+                .child(div().text_color(rgb_of(TEXT_MUTED)).child(label))
+                .child(
+                    div()
+                        .w(px(34.0))
+                        .h(px(20.0))
+                        .rounded_full()
+                        .p(px(2.0))
+                        .flex()
+                        .when(on, |s| s.justify_end().bg(rgb_of(ACCENT)))
+                        .when(!on, |s| s.bg(rgb_of(BORDER_STRONG)))
+                        .child(div().size(px(16.0)).rounded_full().bg(rgb_of(0xffffff))),
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.push_undo();
+                    if let Some(e) = this.ws.element_mut(&id) {
+                        f(e);
+                    }
+                    cx.notify();
+                }))
+        };
+
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .gap(px(16.0))
+            .child(self.inspector_header(kind.label(), Some(e)))
+            .child(field("NAME", self.name_input.clone()))
+            .child(field("DESCRIPTION", self.desc_input.clone()));
+        if kind.has_technology() {
+            col = col.child(field("TECHNOLOGY", self.tech_input.clone()));
+        }
+        if kind.can_be_external() {
+            col = col.child(toggle(
+                "Outside your organisation",
+                e.external,
+                "toggle-external",
+                cx,
+                Box::new(|e: &mut Element| e.external = !e.external),
+            ));
+        }
+        if kind == Kind::Container {
+            col = col.child(toggle(
+                "Draw as a database",
+                e.shape == Shape::Database,
+                "toggle-db",
+                cx,
+                Box::new(|e: &mut Element| {
+                    e.shape = if e.shape == Shape::Database { Shape::Box } else { Shape::Database }
+                }),
+            ));
+        }
+
+        col = col.child(self.icon_picker(e.icon.clone(), cx));
+
+        let mut actions = div().flex().flex_wrap().gap(px(8.0));
+        if let Some(child) = kind.child_kind() {
+            let target = id.clone();
+            actions = actions.child(
+                button("open-diagram", format!("Open {} diagram", child.label().to_lowercase()), cx, move |this, _, cx| {
+                    this.navigate(Some(target.clone()), cx)
+                })
+                .bg(rgba_of(ACCENT, 0.16))
+                .border_color(rgba_of(ACCENT, 0.45)),
+            );
+        }
+        let pinned = self
+            .ws
+            .layouts
+            .get(&c4_core::model::view_key(self.focus.as_deref()))
+            .is_some_and(|l| l.contains_key(&id));
+        if self.focus.is_some() && !d.inner.contains(&id) && pinned {
+            let target = id.clone();
+            actions = actions.child(button("hide", "Hide from diagram", cx, move |this, _, cx| {
+                this.push_undo();
+                let f = this.focus.clone();
+                this.ws.hide_from_view(f.as_deref(), &target);
+                this.select(Selection::None, cx);
+            }));
+        }
+        actions = actions.child(
+            button("delete-el", "Delete", cx, |this, w, cx| this.delete_selection(&DeleteSelection, w, cx))
+                .text_color(rgb_of(DANGER)),
+        );
+        col = col.child(actions);
+
+        // Relationships in and out of this element.
+        let mut rels = div().flex().flex_col().gap(px(4.0));
+        let mut count = 0;
+        for r in &self.ws.relationships {
+            // Include relationships of everything nested inside, since
+            // those are what this element's lines are drawn from.
+            let inside = |x: &str| x == id || self.ws.is_ancestor(&id, x);
+            let (arrow, other, via) = match (inside(&r.source), inside(&r.target)) {
+                (true, false) => ("→", &r.target, &r.source),
+                (false, true) => ("←", &r.source, &r.target),
+                _ => continue,
+            };
+            let via = (*via != id).then(|| format!("via {}", self.ws.name_of(via)));
+            count += 1;
+            let rid = r.id.clone();
+            rels = rels.child(
+                div()
+                    .id(SharedString::from(format!("rel-{rid}")))
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.0))
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(7.0))
+                    .bg(rgb_of(PANEL_RAISED))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(shade(PANEL_RAISED, 0.06)))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(6.0))
+                            .child(div().text_color(rgb_of(ACCENT)).child(arrow))
+                            .child(div().truncate().font_weight(FontWeight::MEDIUM).child(self.ws.name_of(other))),
+                    )
+                    .when(!r.description.is_empty(), |s| {
+                        s.child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(rgb_of(TEXT_MUTED))
+                                .truncate()
+                                .child(r.description.clone()),
+                        )
+                    })
+                    .when_some(via, |s, via| {
+                        s.child(div().text_size(px(10.5)).text_color(rgb_of(TEXT_FAINT)).truncate().child(via))
+                    })
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.select(Selection::Relationship(rid.clone()), cx)
+                    })),
+            );
+        }
+        col.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(section_label("RELATIONSHIPS"))
+                .child(if count == 0 {
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(rgb_of(TEXT_FAINT))
+                        .child("None yet. Drag the + handle onto another element.")
+                } else {
+                    rels
+                }),
+        )
+    }
+}
+
