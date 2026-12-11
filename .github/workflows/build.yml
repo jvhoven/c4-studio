@@ -1,8 +1,10 @@
 name: Build
 
-# Every push and pull request: run the tests and build the macOS and Windows
-# packages (downloadable from the run's "Artifacts").
-# Pushing a tag like v0.2.0: also publish them as a GitHub release.
+# Every push to main and pull request: run the tests (Linux only).
+# Pushing a tag like v1.2.0: also build the macOS and Windows packages and
+# publish them as a release (and to the Homebrew tap).
+# "Run workflow" in the Actions tab: tests plus packages, downloadable from
+# the run's "Artifacts", without publishing anything.
 on:
   push:
     branches: [main]
@@ -34,6 +36,10 @@ jobs:
 
   macos:
     name: macOS (Apple silicon)
+    # macOS and Windows machines are slow to get and use more Actions
+    # minutes, so packages are only built for release tags and manual runs.
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    needs: test
     runs-on: macos-latest
     env:
       # Optional: add these repository secrets to sign with a Developer ID.
@@ -74,6 +80,10 @@ jobs:
 
   windows:
     name: Windows (x64)
+    # macOS and Windows machines are slow to get and use more Actions
+    # minutes, so packages are only built for release tags and manual runs.
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    needs: test
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4

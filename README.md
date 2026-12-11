@@ -46,7 +46,7 @@ Builds aren't signed by default. On macOS, the first time, right-click the app a
 
 ### How releases are made
 
-`.github/workflows/build.yml` runs on every push and pull request: it runs the tests on Linux and builds the macOS and Windows packages, which you can download from the run's **Artifacts**. Push a version tag to publish a release:
+`.github/workflows/build.yml` runs the tests on Linux for every push to `main` and every pull request. The macOS and Windows packages are only built for version tags, because those build machines are slower to get and use more Actions minutes. To build them without releasing, use **Actions → Build → Run workflow**; the packages appear under the run's **Artifacts**. Push a version tag to publish a release:
 
 ```sh
 git tag -a v1.1.0 -m "C4 Studio 1.1.0"
