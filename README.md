@@ -25,6 +25,27 @@ Double-click a system or container to go one level down. The breadcrumb at the t
 - **`c4` command line tool and agent skill.** Read and edit a model from the terminal or let an AI agent do it. The app reloads the file live while it changes, so you can watch an agent draw.
 - Pan, zoom (scroll, or Ctrl+scroll on a trackpad) and fit to screen. Bundled Inter font, so it looks the same on macOS, Windows and Linux.
 
+## Download
+
+Ready-made builds for **macOS** (universal: Apple silicon and Intel, macOS 12+) and **Windows** (x64) are on the [Releases page](https://github.com/jvhoven/c4-studio/releases):
+
+- `C4-Studio-<version>-macos.dmg`: open it and drag **C4 Studio** to Applications.
+- `c4-<version>-macos-universal.tar.gz`: the `c4` command line tool and the agent skill.
+- `C4-Studio-<version>-windows-x64.zip`: `c4studio.exe`, `c4.exe` and the agent skill.
+
+Builds aren't signed by default. On macOS, the first time, right-click the app and choose **Open** (or run `xattr -dr com.apple.quarantine "/Applications/C4 Studio.app"`). On Windows, SmartScreen may ask you to confirm with **More info → Run anyway**.
+
+### How releases are made
+
+`.github/workflows/build.yml` runs on every push and pull request: it runs the tests on Linux and builds the macOS and Windows packages, which you can download from the run's **Artifacts**. Push a version tag to publish a release:
+
+```sh
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+The packaging scripts also run locally: `scripts/package-macos.sh` on a Mac with Xcode, `scripts/package-windows.ps1` on Windows. To sign the macOS app with a Developer ID, add the repository secrets `MACOS_CERTIFICATE` (base64 of a `.p12` export), `MACOS_CERTIFICATE_PASSWORD` and `MACOS_SIGNING_IDENTITY` (such as `Developer ID Application: Your Name (TEAMID)`).
+
 ## Build and run
 
 Needs a **recent stable Rust**. GPUI 0.3 uses standard-library features stabilised in 2026. If the build stops with `use of unstable library feature`, run `rustup update`.
@@ -137,7 +158,9 @@ src/editor.rs       The window: canvas, palette, model tree, inspector, files, u
 src/text_input.rs   Single-line text field (adapted from GPUI's input example)
 src/theme.rs        Colours
 .claude/skills/     The agent skill
-scripts/            Windows cross-compile from WSL
+scripts/            Packaging for macOS and Windows, Windows cross-compile from WSL
+packaging/macos/    Info.plist for the .app bundle
+.github/workflows/  CI: tests, macOS and Windows packages, releases
 assets/fonts/       Inter (SIL Open Font License, see LICENSE-Inter.txt)
 ```
 
