@@ -32,6 +32,8 @@ pub struct Command {
     pub action: Box<dyn Action>,
     /// How many of `keys` the shortcuts overlay lists. The rest still work.
     pub shown: usize,
+    /// A line of explanation, shown in the command palette.
+    pub detail: Option<String>,
 }
 
 pub enum Entry {
@@ -42,7 +44,12 @@ pub enum Entry {
 pub struct Group {
     pub title: String,
     pub entries: Vec<Entry>,
+    /// False for commands that live only in the command palette.
+    pub in_menu: bool,
 }
+
+/// Title of the group of `init.lua` commands that have no menu.
+pub const PALETTE_ONLY: &str = "Commands";
 
 // ----- user customizations ---------------------------------------------------
 
@@ -65,7 +72,9 @@ pub struct Bind {
 #[derive(Clone, Debug)]
 pub struct CustomCommand {
     pub label: String,
-    pub menu: String,
+    /// The menu to add it to. `None`: only the command palette.
+    pub menu: Option<String>,
+    pub detail: Option<String>,
     pub script: usize,
 }
 
@@ -183,6 +192,7 @@ fn cmd(label: impl Into<String>, keys: &[&str], context: Option<&'static str>, a
         keys: keys.iter().map(|k| Key { binding: k.to_string(), context }).collect(),
         action: Box::new(action),
         shown: 1,
+        detail: None,
     })
 }
 
@@ -230,11 +240,12 @@ pub fn default_groups(add_labels: &[&str]) -> Vec<Group> {
                 keys: vec![Key { binding: key.into(), context: canvas }],
                 action,
                 shown: 1,
+                detail: None,
             })
         })
         .collect();
 
-    let g = |title: &str, entries: Vec<Entry>| Group { title: title.into(), entries };
+    let g = |title: &str, entries: Vec<Entry>| Group { title: title.into(), entries, in_menu: true };
     vec![
         g("File", file),
         g(
@@ -269,6 +280,8 @@ pub fn default_groups(add_labels: &[&str]) -> Vec<Group> {
         g(
             "View",
             vec![
+                cmd("Command Palette…", &["secondary-shift-p"], None, CommandPalette),
+                Separator,
                 cmd("Zoom In", &["secondary-=", "secondary-+"], None, ZoomIn),
                 cmd("Zoom Out", &["secondary--"], None, ZoomOut),
                 cmd("Actual Size", &["secondary-1"], None, ResetZoom),
@@ -337,8 +350,13 @@ pub fn groups_with(add_labels: &[&str], custom: &Custom) -> Vec<Group> {
             shown: keys.len().clamp(1, 2),
             keys,
             action: Box::new(RunScript { id: command.script }),
+            detail: command.detail.clone(),
         });
-        match groups.iter_mut().find(|g| g.title.eq_ignore_ascii_case(&command.menu)) {
+        let (title, in_menu) = match &command.menu {
+            Some(menu) => (menu.as_str(), true),
+            None => (PALETTE_ONLY, false),
+        };
+        match groups.iter_mut().find(|g| g.in_menu == in_menu && g.title.eq_ignore_ascii_case(title)) {
             Some(group) => {
                 // Keep user commands together, below a separator.
                 let has_custom = group
@@ -352,7 +370,7 @@ pub fn groups_with(add_labels: &[&str], custom: &Custom) -> Vec<Group> {
             }
             None => {
                 let help = groups.iter().position(|g| g.title == "Help").unwrap_or(groups.len());
-                groups.insert(help, Group { title: command.menu.clone(), entries: vec![entry] });
+                groups.insert(help, Group { title: title.to_string(), entries: vec![entry], in_menu });
             }
         }
     }
@@ -404,6 +422,12 @@ pub fn bind_keys(cx: &mut App) {
             add(&b.key, Box::new(RunScript { id }), cx);
         }
     }
+    // Moving through the command palette's list while typing in its field.
+    let palette = Some(crate::palette::CONTEXT);
+    bindings.push(KeyBinding::new("up", crate::palette::SelectPrev, palette));
+    bindings.push(KeyBinding::new("down", crate::palette::SelectNext, palette));
+    bindings.push(KeyBinding::new("pageup", crate::palette::SelectFirst, palette));
+    bindings.push(KeyBinding::new("pagedown", crate::palette::SelectLast, palette));
     cx.clear_key_bindings();
     crate::text_input::bind_keys(cx);
     cx.bind_keys(bindings);
@@ -417,7 +441,7 @@ pub fn set_menus(cx: &mut App, add_labels: &[&str]) {
         MenuItem::separator(),
         MenuItem::action("Quit C4 Studio", Quit),
     ])];
-    for group in groups(add_labels, cx) {
+    for group in groups(add_labels, cx).into_iter().filter(|g| g.in_menu) {
         menus.push(Menu::new(group.title).items(group.entries.into_iter().map(|e| match e {
             Entry::Separator => MenuItem::separator(),
             Entry::Command(c) => MenuItem::Action {
@@ -567,8 +591,9 @@ mod tests {
             ],
             unbinds: vec![Key { binding: "tab".into(), context: Some(CANVAS) }],
             commands: vec![
-                CustomCommand { label: "Export Everything".into(), menu: "File".into(), script: 0 },
-                CustomCommand { label: "Tidy".into(), menu: "Tools".into(), script: 1 },
+                CustomCommand { label: "Export Everything".into(), menu: Some("File".into()), detail: None, script: 0 },
+                CustomCommand { label: "Tidy".into(), menu: Some("Tools".into()), detail: None, script: 1 },
+                CustomCommand { label: "Hidden".into(), menu: None, detail: Some("Palette only".into()), script: 2 },
             ],
         };
         let groups = groups_with(&["a", "b", "c", "d"], &custom);
@@ -577,7 +602,10 @@ mod tests {
         assert!(find(&groups, "Select Next").keys.is_empty());
         assert_eq!(find(&groups, "Export Everything").keys[0].binding, "secondary-e");
         let titles: Vec<&str> = groups.iter().map(|g| g.title.as_str()).collect();
-        assert_eq!(titles[titles.len() - 2..], ["Tools", "Help"]);
+        assert_eq!(titles[titles.len() - 3..], ["Tools", PALETTE_ONLY, "Help"]);
+        let hidden = groups.iter().find(|g| g.title == PALETTE_ONLY).unwrap();
+        assert!(!hidden.in_menu);
+        assert_eq!(find(&groups, "Hidden").detail.as_deref(), Some("Palette only"));
     }
 
     #[test]

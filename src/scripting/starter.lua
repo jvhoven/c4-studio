@@ -11,9 +11,12 @@
 -- c4.keymap.set("global", "secondary-shift-e", "export_dsl")
 -- c4.keymap.del("canvas", "tab")
 
--- Your own command, with a shortcut and an entry in a menu ("Tools" by default).
+-- Your own command. It's always in the command palette (Cmd/Ctrl+Shift+P);
+-- key, menu and description are optional.
 -- c4.command("Mark as AWS Lambda", {
+--   description = "Sets the technology and icon of the selected box",
 --   key = "secondary-shift-l",
+--   menu = "Tools",
 --   run = function(ctx)
 --     local el = ctx.selection()
 --     if not el or el.type ~= "element" then return ctx.notify("Select a box first") end

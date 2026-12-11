@@ -7,7 +7,7 @@ use gpui::{
     AnyElement, App, BoxShadow, Image, ImageFormat, img, ClickEvent, Context, Div, Entity, FocusHandle, FontWeight,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, PathPromptOptions,
     Pixels, ScrollDelta, ScrollEvent, SharedString, Stateful, Subscription, Window, actions,
-    ClipboardItem, canvas, deferred, div, fill, hsla, point, prelude::*, px, size,
+    ClipboardItem, HighlightStyle, ScrollHandle, StyledText, canvas, deferred, div, fill, hsla, point, prelude::*, px, size,
 };
 
 use c4_core::{
@@ -18,6 +18,7 @@ use c4_core::{
     model::{Diagram, Element, Kind, NODE_H, NODE_W, Pos, Shape, Workspace, box_exit, distance_to_segment},
 };
 use crate::{
+    palette,
     scripting::{self, Host, HostSelection, RunScript, Scripting},
     shortcuts::{self, Entry},
     text_input::{InputChanged, TextInput},
@@ -61,6 +62,7 @@ actions!(
         NudgeUpFar,
         NudgeDownFar,
         ShowShortcuts,
+        CommandPalette,
         OpenConfig,
         ReloadConfig,
         Quit,
@@ -164,6 +166,13 @@ pub struct Editor {
     /// that menu's title doesn't open it straight back up.
     menu_closed_by: Option<(usize, gpui::Point<Pixels>)>,
     shortcuts_open: bool,
+    /// The command palette (Cmd/Ctrl+Shift+P).
+    palette_open: bool,
+    palette_input: Entity<TextInput>,
+    palette_selected: usize,
+    palette_scroll: ScrollHandle,
+    /// Labels of recently run palette commands, newest first.
+    palette_recent: Vec<String>,
     /// The element arrow keys are moving, so a run of nudges is one undo step.
     nudging: Option<String>,
     /// The user's init.lua.
@@ -177,7 +186,13 @@ impl Editor {
         let desc_input = cx.new(|cx| TextInput::new("What it does", cx));
         let tech_input = cx.new(|cx| TextInput::new("e.g. Rust, PostgreSQL", cx));
         let icon_search = cx.new(|cx| TextInput::new("Search icons", cx));
+        let palette_input = cx.new(|cx| TextInput::new("Type a command", cx));
         let subs = vec![
+            cx.subscribe(&palette_input, |this, _, _: &InputChanged, cx| {
+                this.palette_selected = 0;
+                this.palette_scroll.set_offset(point(px(0.0), px(0.0)));
+                cx.notify();
+            }),
             cx.subscribe(&icon_search, |_, _, _: &InputChanged, cx| cx.notify()),
             cx.subscribe(&name_input, |this, _, _: &InputChanged, cx| this.input_changed(Field::Name, cx)),
             cx.subscribe(&desc_input, |this, _, _: &InputChanged, cx| {
@@ -222,6 +237,11 @@ impl Editor {
             open_menu: None,
             menu_closed_by: None,
             shortcuts_open: false,
+            palette_open: false,
+            palette_input,
+            palette_selected: 0,
+            palette_scroll: ScrollHandle::new(),
+            palette_recent: vec![],
             nudging: None,
             scripting: None,
             _subs: subs,
@@ -1123,8 +1143,196 @@ impl Editor {
         self.show_toast(format!("Copied the {level} {name} diagram as Mermaid"), cx);
     }
 
+    // ----- command palette ------------------------------------------------
+
+    fn command_palette(&mut self, _: &CommandPalette, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette_open {
+            self.close_palette(window, cx);
+            return;
+        }
+        self.open_menu = None;
+        self.shortcuts_open = false;
+        self.palette_open = true;
+        self.palette_selected = 0;
+        self.palette_scroll.set_offset(point(px(0.0), px(0.0)));
+        self.palette_input.update(cx, |input, cx| {
+            input.set_content("", cx);
+            input.focus_and_select(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette_open = false;
+        window.focus(&self.canvas_focus, cx);
+        cx.notify();
+    }
+
+    /// The palette's commands and what matches the search, best first.
+    fn palette_results(&self, cx: &App) -> (Vec<palette::Item>, Vec<palette::Hit>) {
+        let items = palette::items(shortcuts::groups(&self.add_labels(), cx));
+        let query = self.palette_input.read(cx).content.to_string();
+        let hits = palette::search(&items, &query, &self.palette_recent);
+        (items, hits)
+    }
+
+    fn palette_move(&mut self, to: impl FnOnce(usize, usize) -> usize, cx: &mut Context<Self>) {
+        let count = self.palette_results(cx).1.len();
+        if count == 0 {
+            return;
+        }
+        self.palette_selected = to(self.palette_selected.min(count - 1), count);
+        self.palette_scroll.scroll_to_item(self.palette_selected);
+        cx.notify();
+    }
+
+    /// Runs the `index`th result, as if its menu item was clicked.
+    fn palette_run(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let (mut items, hits) = self.palette_results(cx);
+        let Some(hit) = hits.get(index) else { return };
+        let item = items.swap_remove(hit.item);
+        palette::remember(&mut self.palette_recent, &item.label);
+        self.close_palette(window, cx);
+        // The canvas has focus again, so canvas-only commands work too.
+        window.dispatch_action(item.action, cx);
+    }
+
+    fn render_palette(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (items, hits) = self.palette_results(cx);
+        let selected = self.palette_selected.min(hits.len().saturating_sub(1));
+        let accent: gpui::Hsla = rgb_of(ACCENT).into();
+
+        let mut list = div()
+            .id("palette-list")
+            .track_scroll(&self.palette_scroll)
+            .max_h(px(380.0))
+            .overflow_y_scroll()
+            .p(px(5.0))
+            .flex()
+            .flex_col();
+        for (row, hit) in hits.iter().enumerate() {
+            let item = &items[hit.item];
+            // Byte ranges of the matched characters, for highlighting.
+            let highlights: Vec<_> = item
+                .label
+                .char_indices()
+                .enumerate()
+                .filter(|(ci, _)| hit.matched.contains(ci))
+                .map(|(_, (b, ch))| {
+                    (b..b + ch.len_utf8(), HighlightStyle { color: Some(accent), font_weight: Some(FontWeight::SEMIBOLD), ..Default::default() })
+                })
+                .collect();
+            let is_selected = row == selected;
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("palette-{row}")))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(16.0))
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .when(is_selected, |s| s.bg(rgba_of(ACCENT, 0.22)))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .whitespace_nowrap()
+                                    .text_size(px(13.0))
+                                    .child(StyledText::new(item.label.clone()).with_highlights(highlights)),
+                            )
+                            .when_some(item.detail.clone(), |s, d| {
+                                s.child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(rgb_of(TEXT_FAINT))
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .child(d),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(div().text_size(px(11.5)).text_color(rgb_of(TEXT_FAINT)).child(item.group.clone()))
+                            .when_some(item.key.clone(), |s, k| s.child(key_hint_text(&k))),
+                    )
+                    .on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, _, cx| {
+                        if this.palette_selected != row {
+                            this.palette_selected = row;
+                            cx.notify();
+                        }
+                    }))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.palette_run(row, window, cx))),
+            );
+        }
+        if hits.is_empty() {
+            list = list.child(
+                div().px(px(10.0)).py(px(10.0)).text_size(px(12.5)).text_color(rgb_of(TEXT_FAINT)).child("No matching commands"),
+            );
+        }
+
+        div()
+            .id("palette-overlay")
+            .absolute()
+            .inset_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .pt(px(72.0))
+            .bg(hsla(220.0 / 360.0, 0.3, 0.03, 0.55))
+            .occlude()
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.close_palette(window, cx)))
+            .child(
+                div()
+                    .id("palette")
+                    .key_context(palette::CONTEXT)
+                    .w(px(600.0))
+                    .max_w(gpui::relative(0.94))
+                    .flex()
+                    .flex_col()
+                    .rounded(px(12.0))
+                    .bg(rgb_of(PANEL_RAISED))
+                    .border_1()
+                    .border_color(rgb_of(BORDER_STRONG))
+                    .shadow(vec![BoxShadow {
+                        color: hsla(0.0, 0.0, 0.0, 0.5),
+                        offset: point(px(0.0), px(16.0)),
+                        blur_radius: px(40.0),
+                        spread_radius: px(0.0),
+                        inset: false,
+                    }])
+                    // Clicks inside don't close it.
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .on_action(cx.listener(|this, _: &palette::SelectNext, _, cx| this.palette_move(|i, n| (i + 1) % n, cx)))
+                    .on_action(cx.listener(|this, _: &palette::SelectPrev, _, cx| this.palette_move(|i, n| (i + n - 1) % n, cx)))
+                    .on_action(cx.listener(|this, _: &palette::SelectFirst, _, cx| this.palette_move(|_, _| 0, cx)))
+                    .on_action(cx.listener(|this, _: &palette::SelectLast, _, cx| this.palette_move(|_, n| n - 1, cx)))
+                    .on_action(cx.listener(|this, _: &Commit, window, cx| this.palette_run(this.palette_selected, window, cx)))
+                    .on_action(cx.listener(|this, _: &Cancel, window, cx| this.close_palette(window, cx)))
+                    .child(
+                        div()
+                            .p(px(8.0))
+                            .border_b_1()
+                            .border_color(rgb_of(BORDER))
+                            .child(self.palette_input.clone()),
+                    )
+                    .child(list),
+            )
+    }
+
     fn show_shortcuts(&mut self, _: &ShowShortcuts, _: &mut Window, cx: &mut Context<Self>) {
         self.open_menu = None;
+        self.palette_open = false;
         self.shortcuts_open = !self.shortcuts_open;
         cx.notify();
     }
@@ -1591,6 +1799,7 @@ impl Render for Editor {
             .on_action(cx.listener(Self::go_to_landscape))
             .on_action(cx.listener(Self::copy_mermaid))
             .on_action(cx.listener(Self::show_shortcuts))
+            .on_action(cx.listener(Self::command_palette))
             .on_action(cx.listener(Self::run_script))
             .on_action(cx.listener(Self::open_config))
             .on_action(cx.listener(Self::reload_config))
@@ -1618,6 +1827,7 @@ impl Render for Editor {
                     .child(self.render_inspector(&d, cx)),
             )
             .when(self.shortcuts_open, |s| s.child(self.render_shortcuts(cx)))
+            .when(self.palette_open, |s| s.child(self.render_palette(cx)))
     }
 }
 
@@ -1726,7 +1936,7 @@ impl Editor {
     /// File / Edit / … menus drawn in the window, for Windows and Linux.
     fn render_menubar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut bar = div().flex().flex_none().items_center().gap(px(2.0));
-        for (i, group) in shortcuts::groups(&self.add_labels(), cx).into_iter().enumerate() {
+        for (i, group) in shortcuts::groups(&self.add_labels(), cx).into_iter().filter(|g| g.in_menu).enumerate() {
             let open = self.open_menu == Some(i);
             let mut title = div()
                 .id(SharedString::from(format!("menu-{i}")))

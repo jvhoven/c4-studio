@@ -32,13 +32,17 @@ fn registers_keymaps_and_commands() {
         c4.keymap.del("canvas", "tab")
         c4.command("Do Thing", { key = "ctrl-shift-t", run = function(ctx) end })
         c4.command("Plain Key", { key = "x", menu = "Edit", run = function(ctx) end })
+        c4.command("Palette Only", { description = "Not in any menu", run = function(ctx) end })
         c4.on("save", function(ctx, path) end)
         c4.notify("hello from init.lua")
     "#,
     );
     assert_eq!(l.error, None);
     assert_eq!(l.custom.binds.len(), 4);
-    assert_eq!(l.custom.commands.len(), 2);
+    assert_eq!(l.custom.commands.len(), 3);
+    assert_eq!(l.custom.commands[1].menu.as_deref(), Some("Edit"));
+    assert_eq!(l.custom.commands[2].menu, None);
+    assert_eq!(l.custom.commands[2].detail.as_deref(), Some("Not in any menu"));
     assert_eq!(l.custom.unbinds.len(), 1);
     assert_eq!(l.notices, ["hello from init.lua"]);
     // A plain key defaults to the canvas, a modified key to everywhere.

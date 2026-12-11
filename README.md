@@ -153,6 +153,7 @@ Every command is in the menu bar with its shortcut: the native menu bar on macOS
 | Go up a level / to the landscape | `Ctrl+↑` / `Ctrl+Shift+↑` |
 | Deselect, then go up | `Esc` |
 | Delete | `Delete` or `Backspace` |
+| Command palette: search every command, including your own | `Ctrl+Shift+P` |
 | Undo / Redo | `Ctrl+Z` / `Ctrl+Shift+Z` (also `Ctrl+Y` on Windows and Linux) |
 | New / Open / Save / Save as | `Ctrl+N` / `Ctrl+O` / `Ctrl+S` / `Ctrl+Shift+S` |
 | Export Structurizr DSL | `Ctrl+E` |
@@ -170,9 +171,12 @@ Like Neovim, C4 Studio runs an `init.lua` at startup. It lives at `~/.config/c4s
 c4.keymap.set("canvas", "g g", "go_to_landscape")
 c4.keymap.del("canvas", "tab")
 
--- Add your own command, with a shortcut and a menu entry
+-- Add your own command to the command palette (Ctrl+Shift+P),
+-- optionally with a shortcut and a menu entry
 c4.command("Mark as AWS Lambda", {
+  description = "Sets the technology of the selected box",
   key = "secondary-shift-l",          -- secondary = Cmd on macOS, Ctrl elsewhere
+  menu = "Tools",
   run = function(ctx)
     local el = ctx.selection()
     if el and el.type == "element" then el.technology = "AWS Lambda" end
@@ -198,6 +202,7 @@ crates/c4-core/     The model as a library, shared by the app and the CLI
   sample.rs         Bookshop model used as a test fixture
 crates/c4-cli/      The `c4` command line tool
 src/editor.rs       The window: canvas, palette, model tree, inspector, files, undo, live reload
+src/palette.rs      Command palette: its items and fuzzy search
 src/shortcuts.rs    Every command and its keys: bindings, menus, shortcuts overlay, plus
                     what init.lua adds or rebinds
 src/scripting/      Lua (mlua, Lua 5.4): loads init.lua, the c4.* API, the ctx object
