@@ -275,6 +275,12 @@ function ctx.notify(msg)
   host().notify(tostring(msg))
 end
 
+--- Arranges the boxes of the open diagram top to bottom along the relationships.
+--- Returns true when anything moved.
+function ctx.layout()
+  return host().layout()
+end
+
 --- Returns the model as "mermaid" (the current diagram), "dsl" or "json".
 --- With a path (relative to the model file), also writes it there.
 function ctx.export(format, path)

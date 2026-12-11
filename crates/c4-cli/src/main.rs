@@ -148,6 +148,12 @@ enum Command {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
+    /// Arrange the boxes top to bottom along the relationships.
+    Layout {
+        /// Only this system's or container's diagram ("landscape" for the top
+        /// level). Without it, every diagram is arranged.
+        view: Option<String>,
+    },
     /// Icon packs.
     #[command(subcommand)]
     Icons(IconsCommand),
@@ -684,6 +690,33 @@ fn run(cli: Cli) -> Result<ExitCode> {
             }
             if errors > 0 || (strict && warnings > 0) {
                 return Ok(ExitCode::from(1));
+            }
+        }
+
+        Command::Layout { view } => {
+            let views: Vec<Option<String>> = match view.as_deref() {
+                None => std::iter::once(None)
+                    .chain(
+                        ws.elements
+                            .iter()
+                            .filter(|e| e.kind.child_kind().is_some() && ws.child_count(&e.id) > 0)
+                            .map(|e| Some(e.id.clone())),
+                    )
+                    .collect(),
+                Some(v) if v.eq_ignore_ascii_case("landscape") => vec![None],
+                Some(v) => vec![Some(resolve(&ws, v)?)],
+            };
+            let mut boxes = 0;
+            for focus in &views {
+                let d = ws.diagram(focus.as_deref());
+                boxes += d.nodes.len();
+                ws.auto_layout(&d);
+            }
+            ops::save(&path, &ws)?;
+            if json_out {
+                print_json(json!({ "diagrams": views.len(), "boxes": boxes }))?;
+            } else {
+                println!("Arranged {boxes} box(es) in {} diagram(s)", views.len());
             }
         }
 

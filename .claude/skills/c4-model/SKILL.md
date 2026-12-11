@@ -52,6 +52,8 @@ c4 export --format mermaid --view "Ticketing"   # Mermaid C4 for a doc or PR
 c4 export --format dsl -o model.dsl             # Structurizr DSL
 ```
 
+After adding or connecting several elements, run `c4 layout` (all diagrams, or `c4 layout "Ticketing"` for one) so the boxes are arranged top to bottom along the relationships. It replaces any positions already set, so skip it when the user has placed boxes by hand.
+
 Answer questions from `view`/`get` output instead of guessing.
 
 ## Drawing a model

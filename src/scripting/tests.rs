@@ -220,3 +220,26 @@ fn skill_reference_matches_the_docs() {
         "copy docs/lua.md to .claude/skills/c4-model/references/lua.md"
     );
 }
+
+#[test]
+fn layout_arranges_the_open_diagram() {
+    let l = load(
+        r#"
+        c4.command("Tidy Up", { run = function(ctx)
+            ctx.connect("Customer", "API", { description = "Uses" })
+            ctx.connect("API", "DB", { description = "Reads" })
+            local moved = ctx.layout()
+            ctx.notify(tostring(moved) .. " " .. tostring(ctx.layout()))
+        end })
+    "#,
+    );
+    assert_eq!(l.error, None);
+    let h = l.scripting.run_script(0, host()).unwrap();
+    // The second call finds everything already in place.
+    assert_eq!(h.notices, ["true false"]);
+    let pos = |name: &str| {
+        let id = h.ws.elements.iter().find(|e| e.name == name).unwrap().id.clone();
+        h.ws.position(Some(&h.ws.elements.iter().find(|e| e.name == "Shop").unwrap().id), &id).unwrap()
+    };
+    assert!(pos("Customer").y < pos("API").y && pos("API").y < pos("DB").y);
+}

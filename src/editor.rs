@@ -36,6 +36,7 @@ actions!(
         NewWorkspace,
         ExportDsl,
         CopyMermaid,
+        AutoLayout,
         DeleteSelection,
         Rename,
         Cancel,
@@ -1183,6 +1184,24 @@ impl Editor {
         cx.notify();
     }
 
+    fn auto_layout(&mut self, _: &AutoLayout, _: &mut Window, cx: &mut Context<Self>) {
+        let d = self.diagram();
+        if d.nodes.is_empty() {
+            return;
+        }
+        let was_dirty = self.dirty;
+        self.push_undo();
+        if self.ws.auto_layout(&d) {
+            self.needs_fit = true;
+            self.show_toast(format!("Arranged {} boxes. Undo with {}.", d.nodes.len(), undo_key(cx)), cx);
+        } else {
+            self.undo.pop();
+            self.dirty = was_dirty;
+            self.show_toast("Already arranged.".to_string(), cx);
+        }
+        cx.notify();
+    }
+
     fn copy_mermaid(&mut self, _: &CopyMermaid, _: &mut Window, cx: &mut Context<Self>) {
         let text = mermaid::to_mermaid(&self.ws, self.focus.as_deref());
         cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -2053,6 +2072,7 @@ impl Render for Editor {
             .on_action(cx.listener(|this, _: &AddItem2, w, cx| this.add_item(1, w, cx)))
             .on_action(cx.listener(|this, _: &AddItem3, w, cx| this.add_item(2, w, cx)))
             .on_action(cx.listener(|this, _: &AddItem4, w, cx| this.add_item(3, w, cx)))
+            .on_action(cx.listener(Self::auto_layout))
             .on_action(cx.listener(|this, _: &NudgeLeft, _, cx| this.nudge(-NUDGE, 0.0, cx)))
             .on_action(cx.listener(|this, _: &NudgeRight, _, cx| this.nudge(NUDGE, 0.0, cx)))
             .on_action(cx.listener(|this, _: &NudgeUp, _, cx| this.nudge(0.0, -NUDGE, cx)))

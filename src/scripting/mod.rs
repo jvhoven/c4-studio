@@ -400,6 +400,15 @@ impl Scripting {
                 })?,
             )?;
             h.set(
+                "layout",
+                scope.create_function(move |_, ()| {
+                    let mut s = st.borrow_mut();
+                    let focus = s.navigate.clone().unwrap_or_else(|| s.focus.clone());
+                    let d = s.ws.diagram(focus.as_deref());
+                    Ok(s.ws.auto_layout(&d))
+                })?,
+            )?;
+            h.set(
                 "export",
                 scope.create_function(move |_, (format, path): (String, Option<String>)| {
                     let s = st.borrow();
