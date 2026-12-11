@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Builds a universal (Apple silicon + Intel) "C4 Studio.app" and the `c4`
+# Builds "C4 Studio.app" for Apple silicon (arm64) and the `c4`
 # command line tool, and packs them into dist/:
 #   dist/C4-Studio-<version>-macos.dmg        the app, drag it to Applications
-#   dist/c4-<version>-macos-universal.tar.gz  the `c4` command line tool
+#   dist/c4-<version>-macos-arm64.tar.gz      the `c4` command line tool
 #
 # Run on a Mac with Xcode installed. Used by .github/workflows/build.yml.
 #
@@ -13,7 +13,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 VERSION="${VERSION:-$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)}"
-TARGETS=(aarch64-apple-darwin x86_64-apple-darwin)
+# Apple silicon only; Intel Macs aren't supported. Building for the target
+# explicitly also works from an Intel Mac.
+TARGET=aarch64-apple-darwin
 export MACOSX_DEPLOYMENT_TARGET=12.0
 
 # GPUI compiles its Metal shaders at build time. Since Xcode 26 the Metal
@@ -23,10 +25,8 @@ if ! xcrun -sdk macosx -f metal >/dev/null 2>&1 || ! xcrun -sdk macosx metal --v
     xcodebuild -downloadComponent MetalToolchain
 fi
 
-for t in "${TARGETS[@]}"; do
-    rustup target add "$t" >/dev/null
-    cargo build --release --locked --target "$t" -p c4studio -p c4-cli
-done
+rustup target add "$TARGET" >/dev/null
+cargo build --release --locked --target "$TARGET" -p c4studio -p c4-cli
 
 DIST=dist
 STAGE="$DIST/stage"
@@ -34,11 +34,9 @@ APP="$STAGE/C4 Studio.app"
 rm -rf "$STAGE"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$DIST"
 
-lipo -create -output "$APP/Contents/MacOS/c4studio" \
-    target/aarch64-apple-darwin/release/c4studio target/x86_64-apple-darwin/release/c4studio
+cp "target/$TARGET/release/c4studio" "$APP/Contents/MacOS/c4studio"
 mkdir -p "$STAGE/cli"
-lipo -create -output "$STAGE/cli/c4" \
-    target/aarch64-apple-darwin/release/c4 target/x86_64-apple-darwin/release/c4
+cp "target/$TARGET/release/c4" "$STAGE/cli/c4"
 
 sed "s/@VERSION@/$VERSION/g" packaging/macos/Info.plist > "$APP/Contents/Info.plist"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
@@ -59,7 +57,7 @@ lipo -info "$APP/Contents/MacOS/c4studio"
 # The command line tool, with the agent skill, a README and the license.
 cp README.md LICENSE "$STAGE/cli/"
 mkdir -p "$STAGE/cli/skills" && cp -R .claude/skills/c4-model "$STAGE/cli/skills/"
-tar -czf "$DIST/c4-$VERSION-macos-universal.tar.gz" -C "$STAGE/cli" .
+tar -czf "$DIST/c4-$VERSION-macos-arm64.tar.gz" -C "$STAGE/cli" .
 
 # Disk image with the app and a shortcut to Applications.
 DMG_ROOT="$STAGE/dmg"

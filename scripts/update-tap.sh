@@ -5,7 +5,7 @@
 #   scripts/update-tap.sh VERSION DIST_DIR TAP_DIR
 #
 # DIST_DIR must hold C4-Studio-VERSION-macos.dmg and
-# c4-VERSION-macos-universal.tar.gz, as built by scripts/package-macos.sh.
+# c4-VERSION-macos-arm64.tar.gz, as built by scripts/package-macos.sh.
 # The release job in .github/workflows/build.yml runs this, uploads those two
 # files to a "c4-studio-vVERSION" release in the tap, and pushes the result.
 set -euo pipefail
@@ -16,7 +16,7 @@ TAP=${3:?usage: update-tap.sh VERSION DIST_DIR TAP_DIR}
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 
 DMG="$DIST/C4-Studio-$VERSION-macos.dmg"
-CLI="$DIST/c4-$VERSION-macos-universal.tar.gz"
+CLI="$DIST/c4-$VERSION-macos-arm64.tar.gz"
 for f in "$DMG" "$CLI"; do
     [ -f "$f" ] || { echo "missing $f" >&2; exit 1; }
 done

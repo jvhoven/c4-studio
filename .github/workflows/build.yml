@@ -33,7 +33,7 @@ jobs:
       - run: cargo test --workspace --locked
 
   macos:
-    name: macOS (universal)
+    name: macOS (Apple silicon)
     runs-on: macos-latest
     env:
       # Optional: add these repository secrets to sign with a Developer ID.
@@ -45,7 +45,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
+          targets: aarch64-apple-darwin
       - uses: Swatinem/rust-cache@v2
       - name: Import signing certificate
         # MACOS_CERTIFICATE is a base64-encoded .p12 export of the certificate.
@@ -132,7 +132,7 @@ jobs:
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           TAG="c4-studio-v$VERSION"
-          FILES=("dist/C4-Studio-$VERSION-macos.dmg" "dist/c4-$VERSION-macos-universal.tar.gz")
+          FILES=("dist/C4-Studio-$VERSION-macos.dmg" "dist/c4-$VERSION-macos-arm64.tar.gz")
           if gh release view "$TAG" --repo "$TAP_REPO" >/dev/null 2>&1; then
             gh release upload "$TAG" "${FILES[@]}" --repo "$TAP_REPO" --clobber
           else

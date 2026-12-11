@@ -27,10 +27,10 @@ Double-click a system or container to go one level down. The breadcrumb at the t
 
 ## Download
 
-Ready-made builds for **macOS** (universal: Apple silicon and Intel, macOS 12+) and **Windows** (x64) are on the [Releases page](https://github.com/jvhoven/c4-studio/releases):
+Ready-made builds for **macOS** (Apple silicon, macOS 12+; Intel Macs aren't supported) and **Windows** (x64) are on the [Releases page](https://github.com/jvhoven/c4-studio/releases):
 
 - `C4-Studio-<version>-macos.dmg`: open it and drag **C4 Studio** to Applications.
-- `c4-<version>-macos-universal.tar.gz`: the `c4` command line tool and the agent skill.
+- `c4-<version>-macos-arm64.tar.gz`: the `c4` command line tool and the agent skill.
 - `C4-Studio-<version>-windows-x64.zip`: `c4studio.exe`, `c4.exe` and the agent skill.
 
 On macOS you can also use Homebrew:
