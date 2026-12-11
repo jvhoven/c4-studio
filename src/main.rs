@@ -5,6 +5,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod editor;
+mod shortcuts;
 mod text_input;
 mod theme;
 
@@ -36,7 +37,7 @@ fn main() {
         }
 
         text_input::bind_keys(cx);
-        editor::bind_keys(cx);
+        shortcuts::bind_keys(cx);
         cx.on_action(|_: &editor::Quit, cx| cx.quit());
 
         let file = file.clone();

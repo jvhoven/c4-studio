@@ -4,19 +4,21 @@
 use std::{cell::Cell, collections::HashMap, path::PathBuf, rc::Rc, sync::Arc, time::{Duration, SystemTime}};
 
 use gpui::{
-    AnyElement, App, BoxShadow, Image, ImageFormat, img, ClickEvent, Context, Div, Entity, FocusHandle, FontWeight,
-    KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, PathPromptOptions,
+    AnyElement, BoxShadow, Image, ImageFormat, img, ClickEvent, Context, Div, Entity, FocusHandle, FontWeight,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, PathPromptOptions,
     Pixels, ScrollDelta, ScrollEvent, SharedString, Stateful, Subscription, Window, actions,
-    canvas, div, fill, hsla, point, prelude::*, px, size,
+    ClipboardItem, canvas, deferred, div, fill, hsla, point, prelude::*, px, size,
 };
 
 use c4_core::{
     dsl,
     icons::IconIndex,
+    mermaid,
     ops,
     model::{Diagram, Element, Kind, NODE_H, NODE_W, Pos, Shape, Workspace, box_exit, distance_to_segment},
 };
 use crate::{
+    shortcuts::{self, Entry},
     text_input::{InputChanged, TextInput},
     theme::*,
 };
@@ -31,38 +33,73 @@ actions!(
         Open,
         NewWorkspace,
         ExportDsl,
+        CopyMermaid,
         DeleteSelection,
+        Rename,
         Cancel,
         Commit,
         FitView,
         ZoomIn,
         ZoomOut,
+        ResetZoom,
+        SelectNext,
+        SelectPrevious,
+        OpenSelected,
+        GoUp,
+        GoToLandscape,
+        AddItem1,
+        AddItem2,
+        AddItem3,
+        AddItem4,
+        NudgeLeft,
+        NudgeRight,
+        NudgeUp,
+        NudgeDown,
+        NudgeLeftFar,
+        NudgeRightFar,
+        NudgeUpFar,
+        NudgeDownFar,
+        ShowShortcuts,
         Quit,
     ]
 );
 
-pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new(crate::key("secondary-z"), Undo, None),
-        KeyBinding::new(crate::key("secondary-shift-z"), Redo, None),
-        KeyBinding::new("ctrl-y", Redo, None),
-        KeyBinding::new(crate::key("secondary-s"), Save, None),
-        KeyBinding::new(crate::key("secondary-shift-s"), SaveAs, None),
-        KeyBinding::new(crate::key("secondary-o"), Open, None),
-        KeyBinding::new(crate::key("secondary-n"), NewWorkspace, None),
-        KeyBinding::new(crate::key("secondary-e"), ExportDsl, None),
-        KeyBinding::new(crate::key("secondary-0"), FitView, None),
-        KeyBinding::new(crate::key("secondary-="), ZoomIn, None),
-        KeyBinding::new(crate::key("secondary--"), ZoomOut, None),
-        KeyBinding::new(crate::key("secondary-q"), Quit, None),
-        KeyBinding::new("delete", DeleteSelection, Some("Canvas")),
-        KeyBinding::new("backspace", DeleteSelection, Some("Canvas")),
-        KeyBinding::new("escape", Cancel, None),
-        KeyBinding::new("enter", Commit, Some("TextInput")),
-    ]);
+const SIDEBAR_W: f32 = 248.0;
+/// Arrow keys move a box by one grid step; with Shift, by five.
+const NUDGE: f32 = 10.0;
+const NUDGE_FAR: f32 = 50.0;
+
+fn undo_key() -> String {
+    shortcuts::display_for(&Undo).unwrap_or_default()
 }
 
-const SIDEBAR_W: f32 = 248.0;
+/// A small key cap, like the ones printed on keyboards.
+fn key_hint(binding: &str) -> Div {
+    key_hint_text(&shortcuts::display(binding))
+}
+
+fn key_hint_text(text: &str) -> Div {
+    div()
+        .flex_none()
+        .px(px(6.0))
+        .py(px(1.0))
+        .rounded(px(5.0))
+        .border_1()
+        .border_color(rgb_of(BORDER_STRONG))
+        .bg(rgb_of(FIELD))
+        .text_size(px(11.0))
+        .text_color(rgb_of(TEXT_MUTED))
+        .whitespace_nowrap()
+        .child(text.to_string())
+}
+
+fn section_label_owned(text: String) -> Div {
+    div()
+        .text_size(px(10.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb_of(TEXT_FAINT))
+        .child(text)
+}
 const INSPECTOR_W: f32 = 312.0;
 const TOPBAR_H: f32 = 52.0;
 const HEAD: f32 = 46.0; // how far a person's head rises above the body
@@ -118,6 +155,14 @@ pub struct Editor {
     /// changes made by someone else (such as the `c4` CLI) can be picked up.
     disk_mtime: Option<SystemTime>,
     warned_mtime: Option<SystemTime>,
+    /// Index of the open menu in the in-window menu bar (not used on macOS).
+    open_menu: Option<usize>,
+    /// Set when a click outside closed a menu, so the same click landing on
+    /// that menu's title doesn't open it straight back up.
+    menu_closed_by: Option<(usize, gpui::Point<Pixels>)>,
+    shortcuts_open: bool,
+    /// The element arrow keys are moving, so a run of nudges is one undo step.
+    nudging: Option<String>,
     _subs: Vec<Subscription>,
 }
 
@@ -169,10 +214,15 @@ impl Editor {
             icon_search,
             disk_mtime: None,
             warned_mtime: None,
+            open_menu: None,
+            menu_closed_by: None,
+            shortcuts_open: false,
+            nudging: None,
             _subs: subs,
         };
         this.watch_file(cx);
         this.sync_inputs(cx);
+        this.update_menus(cx);
         this
     }
 
@@ -231,6 +281,7 @@ impl Editor {
     fn select(&mut self, sel: Selection, cx: &mut Context<Self>) {
         if sel != self.selection {
             self.selection = sel;
+            self.nudging = None;
             self.text_snapshot_taken = false;
             self.sync_inputs(cx);
         }
@@ -308,8 +359,42 @@ impl Editor {
             self.needs_fit = true;
             self.hover = None;
             self.drag = Drag::None;
+            self.update_menus(cx);
         }
         self.select(Selection::None, cx);
+    }
+
+    /// What the palette (and the Add menu, keys 1-4) can add on this diagram.
+    fn palette(&self) -> Vec<(Kind, bool, Shape, &'static str, &'static str)> {
+        match self.focus.as_ref().and_then(|f| self.ws.element(f)).map(|e| e.kind) {
+            None => vec![
+                (Kind::Person, false, Shape::Box, "Person", "A user or role"),
+                (Kind::SoftwareSystem, false, Shape::Box, "Software System", "Something you build"),
+                (Kind::SoftwareSystem, true, Shape::Box, "External System", "A system you rely on"),
+                (Kind::Person, true, Shape::Box, "External Person", "Someone outside the org"),
+            ],
+            Some(Kind::SoftwareSystem) => vec![
+                (Kind::Container, false, Shape::Box, "Container", "App, service or function"),
+                (Kind::Container, false, Shape::Database, "Database", "A data store"),
+                (Kind::Person, false, Shape::Box, "Person", "A user or role"),
+                (Kind::SoftwareSystem, true, Shape::Box, "External System", "A system you rely on"),
+            ],
+            Some(_) => vec![
+                (Kind::Component, false, Shape::Box, "Component", "A module inside it"),
+                (Kind::Person, false, Shape::Box, "Person", "A user or role"),
+                (Kind::SoftwareSystem, true, Shape::Box, "External System", "A system you rely on"),
+            ],
+        }
+    }
+
+    fn add_labels(&self) -> Vec<&'static str> {
+        self.palette().iter().map(|p| p.3).collect()
+    }
+
+    fn update_menus(&self, cx: &mut Context<Self>) {
+        if shortcuts::MAC {
+            shortcuts::set_menus(cx, &self.add_labels());
+        }
     }
 
     /// Shows the diagram an element appears in, with the element selected.
@@ -411,20 +496,23 @@ impl Editor {
                 self.ws.remove_element(&id);
                 self.select(Selection::None, cx);
                 let extra = if nested > 0 { " and everything inside it" } else { "" };
-                self.show_toast(format!("Deleted {name}{extra}. Undo with Ctrl+Z."), cx);
+                self.show_toast(format!("Deleted {name}{extra}. Undo with {}.", undo_key()), cx);
             }
             Selection::Relationship(id) => {
                 self.push_undo();
                 self.ws.remove_relationship(&id);
                 self.select(Selection::None, cx);
-                self.show_toast("Deleted relationship. Undo with Ctrl+Z.", cx);
+                self.show_toast(format!("Deleted relationship. Undo with {}.", undo_key()), cx);
             }
             Selection::None => {}
         }
     }
 
     fn cancel(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.canvas_focus.is_focused(window) {
+        if self.open_menu.is_some() || self.shortcuts_open {
+            self.open_menu = None;
+            self.shortcuts_open = false;
+        } else if !self.canvas_focus.is_focused(window) {
             window.focus(&self.canvas_focus, cx);
         } else if !matches!(self.drag, Drag::None) {
             self.drag = Drag::None;
@@ -593,7 +681,7 @@ impl Editor {
         self.path = None;
         self.navigate(None, cx);
         self.sync_inputs(cx);
-        self.show_toast("New workspace. Undo with Ctrl+Z to get the old one back.", cx);
+        self.show_toast(format!("New workspace. Undo with {} to get the old one back.", undo_key()), cx);
     }
 
     fn export_dsl(&mut self, _: &ExportDsl, _: &mut Window, cx: &mut Context<Self>) {
@@ -795,6 +883,121 @@ impl Editor {
     fn zoom_out(&mut self, _: &ZoomOut, window: &mut Window, cx: &mut Context<Self>) {
         let (w, h) = self.canvas_size(window);
         self.zoom_at((w / 2.0, h / 2.0), 1.0 / 1.2, cx);
+    }
+
+    fn reset_zoom(&mut self, _: &ResetZoom, window: &mut Window, cx: &mut Context<Self>) {
+        let (w, h) = self.canvas_size(window);
+        self.zoom_at((w / 2.0, h / 2.0), 1.0 / self.zoom, cx);
+    }
+
+    // ----- keyboard commands ----------------------------------------------
+
+    fn rename(&mut self, _: &Rename, window: &mut Window, cx: &mut Context<Self>) {
+        // Relationships have no name; their description is what they're called.
+        let input = match self.selection {
+            Selection::Relationship(_) => &self.desc_input,
+            _ => &self.name_input,
+        };
+        input.update(cx, |i, cx| i.focus_and_select(window, cx));
+    }
+
+    /// Elements on the current diagram in reading order (top to bottom, left to right).
+    fn reading_order(&self) -> Vec<String> {
+        let d = self.diagram();
+        let mut nodes: Vec<(String, Pos)> = d
+            .nodes
+            .iter()
+            .map(|id| (id.clone(), self.ws.position(self.focus.as_deref(), id).unwrap_or(Pos::new(0.0, 0.0))))
+            .collect();
+        nodes.sort_by(|a, b| {
+            let row = |p: &Pos| (p.y / (NODE_H * 0.75)).round() as i64;
+            row(&a.1).cmp(&row(&b.1)).then(a.1.x.total_cmp(&b.1.x))
+        });
+        nodes.into_iter().map(|(id, _)| id).collect()
+    }
+
+    fn step_selection(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let order = self.reading_order();
+        if order.is_empty() {
+            return;
+        }
+        let current = match &self.selection {
+            Selection::Element(id) => order.iter().position(|n| n == id),
+            _ => None,
+        };
+        let next = match (current, forward) {
+            (None, true) => 0,
+            (None, false) => order.len() - 1,
+            (Some(i), true) => (i + 1) % order.len(),
+            (Some(i), false) => (i + order.len() - 1) % order.len(),
+        };
+        self.select(Selection::Element(order[next].clone()), cx);
+    }
+
+    fn select_next(&mut self, _: &SelectNext, _: &mut Window, cx: &mut Context<Self>) {
+        self.step_selection(true, cx);
+    }
+
+    fn select_previous(&mut self, _: &SelectPrevious, _: &mut Window, cx: &mut Context<Self>) {
+        self.step_selection(false, cx);
+    }
+
+    fn open_selected(&mut self, _: &OpenSelected, window: &mut Window, cx: &mut Context<Self>) {
+        match self.selection.clone() {
+            Selection::Element(id) => {
+                let opens = self.ws.element(&id).and_then(|e| e.kind.child_kind()).is_some();
+                if opens {
+                    self.navigate(Some(id), cx);
+                } else {
+                    self.rename(&Rename, window, cx);
+                }
+            }
+            Selection::Relationship(_) => self.rename(&Rename, window, cx),
+            Selection::None => {}
+        }
+    }
+
+    fn go_up(&mut self, _: &GoUp, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(f) = self.focus.clone() {
+            let parent = self.ws.element(&f).and_then(|e| e.parent.clone());
+            self.navigate(parent, cx);
+            self.select(Selection::Element(f), cx);
+        }
+    }
+
+    fn go_to_landscape(&mut self, _: &GoToLandscape, _: &mut Window, cx: &mut Context<Self>) {
+        self.navigate(None, cx);
+    }
+
+    fn add_item(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((kind, external, shape, _, _)) = self.palette().get(index).copied() {
+            self.add_element(kind, external, shape, window, cx);
+        }
+    }
+
+    fn nudge(&mut self, dx: f32, dy: f32, cx: &mut Context<Self>) {
+        let Selection::Element(id) = self.selection.clone() else { return };
+        let Some(p) = self.ws.position(self.focus.as_deref(), &id) else { return };
+        if self.nudging.as_ref() != Some(&id) {
+            self.push_undo();
+            self.nudging = Some(id.clone());
+        }
+        self.ws.set_position(self.focus.as_deref(), &id, Pos::new(snap(p.x + dx), snap(p.y + dy)));
+        self.dirty = true;
+        cx.notify();
+    }
+
+    fn copy_mermaid(&mut self, _: &CopyMermaid, _: &mut Window, cx: &mut Context<Self>) {
+        let text = mermaid::to_mermaid(&self.ws, self.focus.as_deref());
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        let (level, name) = self.level();
+        self.show_toast(format!("Copied the {level} {name} diagram as Mermaid"), cx);
+    }
+
+    fn show_shortcuts(&mut self, _: &ShowShortcuts, _: &mut Window, cx: &mut Context<Self>) {
+        self.open_menu = None;
+        self.shortcuts_open = !self.shortcuts_open;
+        cx.notify();
     }
 
     // ----- hit testing ----------------------------------------------------
@@ -1229,6 +1432,7 @@ impl Render for Editor {
         ));
 
         div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -1248,6 +1452,28 @@ impl Render for Editor {
             .on_action(cx.listener(Self::fit_view))
             .on_action(cx.listener(Self::zoom_in))
             .on_action(cx.listener(Self::zoom_out))
+            .on_action(cx.listener(Self::reset_zoom))
+            .on_action(cx.listener(Self::delete_selection))
+            .on_action(cx.listener(Self::rename))
+            .on_action(cx.listener(Self::select_next))
+            .on_action(cx.listener(Self::select_previous))
+            .on_action(cx.listener(Self::open_selected))
+            .on_action(cx.listener(Self::go_up))
+            .on_action(cx.listener(Self::go_to_landscape))
+            .on_action(cx.listener(Self::copy_mermaid))
+            .on_action(cx.listener(Self::show_shortcuts))
+            .on_action(cx.listener(|this, _: &AddItem1, w, cx| this.add_item(0, w, cx)))
+            .on_action(cx.listener(|this, _: &AddItem2, w, cx| this.add_item(1, w, cx)))
+            .on_action(cx.listener(|this, _: &AddItem3, w, cx| this.add_item(2, w, cx)))
+            .on_action(cx.listener(|this, _: &AddItem4, w, cx| this.add_item(3, w, cx)))
+            .on_action(cx.listener(|this, _: &NudgeLeft, _, cx| this.nudge(-NUDGE, 0.0, cx)))
+            .on_action(cx.listener(|this, _: &NudgeRight, _, cx| this.nudge(NUDGE, 0.0, cx)))
+            .on_action(cx.listener(|this, _: &NudgeUp, _, cx| this.nudge(0.0, -NUDGE, cx)))
+            .on_action(cx.listener(|this, _: &NudgeDown, _, cx| this.nudge(0.0, NUDGE, cx)))
+            .on_action(cx.listener(|this, _: &NudgeLeftFar, _, cx| this.nudge(-NUDGE_FAR, 0.0, cx)))
+            .on_action(cx.listener(|this, _: &NudgeRightFar, _, cx| this.nudge(NUDGE_FAR, 0.0, cx)))
+            .on_action(cx.listener(|this, _: &NudgeUpFar, _, cx| this.nudge(0.0, -NUDGE_FAR, cx)))
+            .on_action(cx.listener(|this, _: &NudgeDownFar, _, cx| this.nudge(0.0, NUDGE_FAR, cx)))
             .child(self.render_topbar(cx))
             .child(
                 div()
@@ -1259,6 +1485,7 @@ impl Render for Editor {
                     .child(self.render_canvas(&d, cx))
                     .child(self.render_inspector(&d, cx)),
             )
+            .when(self.shortcuts_open, |s| s.child(self.render_shortcuts(cx)))
     }
 }
 
@@ -1321,6 +1548,10 @@ impl Editor {
                     .items_center()
                     .gap(px(12.0))
                     .min_w_0()
+                    .when(!shortcuts::MAC, |s| {
+                        s.child(self.render_menubar(cx))
+                            .child(div().flex_none().w(px(1.0)).h(px(20.0)).bg(rgb_of(BORDER)))
+                    })
                     .child(
                         div()
                             .flex_none()
@@ -1360,27 +1591,242 @@ impl Editor {
             )
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let focus_kind = self.focus.as_ref().and_then(|f| self.ws.element(f)).map(|e| e.kind);
-        let palette: Vec<(Kind, bool, Shape, &str, &str)> = match focus_kind {
-            None => vec![
-                (Kind::Person, false, Shape::Box, "Person", "A user or role"),
-                (Kind::SoftwareSystem, false, Shape::Box, "Software System", "Something you build"),
-                (Kind::SoftwareSystem, true, Shape::Box, "External System", "Something you depend on"),
-                (Kind::Person, true, Shape::Box, "External Person", "Someone outside the org"),
-            ],
-            Some(Kind::SoftwareSystem) => vec![
-                (Kind::Container, false, Shape::Box, "Container", "App, service or function"),
-                (Kind::Container, false, Shape::Database, "Database", "A data store"),
-                (Kind::Person, false, Shape::Box, "Person", "A user or role"),
-                (Kind::SoftwareSystem, true, Shape::Box, "External System", "Something you depend on"),
-            ],
-            Some(_) => vec![
-                (Kind::Component, false, Shape::Box, "Component", "A module inside it"),
-                (Kind::Person, false, Shape::Box, "Person", "A user or role"),
-                (Kind::SoftwareSystem, true, Shape::Box, "External System", "Something you depend on"),
-            ],
+    /// File / Edit / … menus drawn in the window, for Windows and Linux.
+    fn render_menubar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut bar = div().flex().flex_none().items_center().gap(px(2.0));
+        for (i, group) in shortcuts::groups(&self.add_labels()).into_iter().enumerate() {
+            let open = self.open_menu == Some(i);
+            let mut title = div()
+                .id(SharedString::from(format!("menu-{i}")))
+                .relative()
+                .child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .rounded(px(6.0))
+                        .text_size(px(13.0))
+                        .text_color(rgb_of(if open { TEXT } else { TEXT_MUTED }))
+                        .when(open, |s| s.bg(rgb_of(PANEL_RAISED)))
+                        .hover(|s| s.bg(rgb_of(PANEL_RAISED)).text_color(rgb_of(TEXT)))
+                        .child(group.title),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        let just_closed = this.menu_closed_by.take() == Some((i, ev.position));
+                        this.open_menu = if just_closed || this.open_menu == Some(i) { None } else { Some(i) };
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
+                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    // Like a native menu bar: once one menu is open, hovering
+                    // another title switches to it.
+                    if *hovered && this.open_menu.is_some_and(|o| o != i) {
+                        this.open_menu = Some(i);
+                        cx.notify();
+                    }
+                }));
+            if open {
+                title = title.child(
+                    deferred(div().absolute().top(px(26.0)).left(px(0.0)).child(self.render_menu(i, group, cx)))
+                        .with_priority(1),
+                );
+            }
+            bar = bar.child(title);
+        }
+        bar
+    }
+
+    fn render_menu(&self, index: usize, group: shortcuts::Group, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut menu = div()
+            .id(SharedString::from(format!("menu-list-{index}")))
+            .mt(px(6.0))
+            .min_w(px(250.0))
+            .p(px(5.0))
+            .flex()
+            .flex_col()
+            .rounded(px(9.0))
+            .bg(rgb_of(PANEL_RAISED))
+            .border_1()
+            .border_color(rgb_of(BORDER_STRONG))
+            .shadow(vec![BoxShadow {
+                color: hsla(0.0, 0.0, 0.0, 0.45),
+                offset: point(px(0.0), px(10.0)),
+                blur_radius: px(28.0),
+                spread_radius: px(0.0),
+                inset: false,
+            }])
+            .occlude()
+            .on_mouse_down_out(cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                if this.open_menu == Some(index) {
+                    this.open_menu = None;
+                    this.menu_closed_by = Some((index, ev.position));
+                    cx.notify();
+                }
+            }));
+        for (j, entry) in group.entries.into_iter().enumerate() {
+            match entry {
+                Entry::Separator => {
+                    menu = menu.child(div().h(px(1.0)).mx(px(6.0)).my(px(4.0)).bg(rgb_of(BORDER)));
+                }
+                Entry::Command(c) => {
+                    let action = c.action;
+                    menu = menu.child(
+                        div()
+                            .id(SharedString::from(format!("menu-{index}-{j}")))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(24.0))
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(px(6.0))
+                            .text_size(px(13.0))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgba_of(ACCENT, 0.22)))
+                            .child(div().whitespace_nowrap().child(c.label))
+                            .when_some(c.keys.first(), |s, k| {
+                                s.child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(rgb_of(TEXT_FAINT))
+                                        .whitespace_nowrap()
+                                        .child(shortcuts::display(k)),
+                                )
+                            })
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.open_menu = None;
+                                window.dispatch_action(action.boxed_clone(), cx);
+                                cx.notify();
+                            })),
+                    );
+                }
+            }
+        }
+        menu
+    }
+
+    /// Every shortcut, grouped like the menus, plus what the mouse does.
+    fn render_shortcuts(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let row = |label: String, keys: Vec<String>| {
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .py(px(3.0))
+                .child(div().text_size(px(12.5)).text_color(rgb_of(TEXT_MUTED)).child(label))
+                .child(div().flex().gap(px(4.0)).children(keys.into_iter().map(|k| key_hint_text(&k))))
         };
+        let column = |title: &str, rows: Vec<Div>| {
+            div()
+                .w(px(268.0))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(div().mb(px(4.0)).child(section_label_owned(title.to_uppercase())))
+                .children(rows)
+        };
+
+        let mut columns = vec![];
+        for group in shortcuts::groups(&self.add_labels()) {
+            let rows = group
+                .entries
+                .into_iter()
+                .filter_map(|e| match e {
+                    Entry::Command(c) => {
+                        let keys = c.keys.iter().take(c.shown).map(|k| shortcuts::display(k)).collect();
+                        Some(row(c.label, keys))
+                    }
+                    Entry::Separator => None,
+                })
+                .collect();
+            columns.push(column(group.title, rows));
+        }
+        let mouse = [
+            ("Move a box", "Drag it"),
+            ("Pan", "Drag the background"),
+            ("Zoom", "Scroll"),
+            ("Open a system or container", "Double-click"),
+            ("Connect two boxes", "Drag the + handle"),
+            ("Connect (alternative)", "Shift-drag a box"),
+        ];
+        columns.push(column(
+            "Mouse",
+            mouse
+                .into_iter()
+                .map(|(what, how)| {
+                    div()
+                        .flex()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .py(px(3.0))
+                        .text_size(px(12.5))
+                        .child(div().text_color(rgb_of(TEXT_MUTED)).child(what))
+                        .child(div().text_color(rgb_of(TEXT_FAINT)).child(how))
+                })
+                .collect(),
+        ));
+
+        div()
+            .id("shortcuts-overlay")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(hsla(220.0 / 360.0, 0.3, 0.03, 0.72))
+            .occlude()
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.shortcuts_open = false;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .id("shortcuts-panel")
+                    .w(px(980.0))
+                    .max_w(gpui::relative(0.94))
+                    .max_h(gpui::relative(0.9))
+                    .overflow_y_scroll()
+                    .p(px(24.0))
+                    .rounded(px(14.0))
+                    .bg(rgb_of(PANEL))
+                    .border_1()
+                    .border_color(rgb_of(BORDER_STRONG))
+                    .shadow(vec![BoxShadow {
+                        color: hsla(0.0, 0.0, 0.0, 0.5),
+                        offset: point(px(0.0), px(16.0)),
+                        blur_radius: px(48.0),
+                        spread_radius: px(0.0),
+                        inset: false,
+                    }])
+                    // Clicks inside the panel don't close it.
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .mb(px(18.0))
+                            .child(div().text_size(px(18.0)).font_weight(FontWeight::SEMIBOLD).child("Keyboard shortcuts"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .text_size(px(12.0))
+                                    .text_color(rgb_of(TEXT_FAINT))
+                                    .child("Close with")
+                                    .child(key_hint("escape")),
+                            ),
+                    )
+                    .child(div().flex().flex_wrap().gap_x(px(36.0)).gap_y(px(22.0)).children(columns)),
+            )
+    }
+
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = self.palette();
 
         let mut items = div().flex().flex_col().gap(px(4.0));
         for (i, (kind, external, shape, label, hint)) in palette.into_iter().enumerate() {
@@ -1406,9 +1852,17 @@ impl Editor {
                             .flex_col()
                             .min_w_0()
                             .child(div().font_weight(FontWeight::MEDIUM).child(label))
-                            .child(div().text_size(px(11.5)).text_color(rgb_of(TEXT_MUTED)).child(hint)),
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(rgb_of(TEXT_MUTED))
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .child(hint),
+                            ),
                     )
-                    .child(div().ml_auto().text_color(rgb_of(TEXT_FAINT)).text_size(px(16.0)).child("+"))
+                    .child(key_hint(&(i + 1).to_string()).ml_auto())
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.add_element(kind, external, shape, window, cx)
                     })),
@@ -1740,14 +2194,13 @@ impl Editor {
             .h_full()
             .overflow_hidden()
             .bg(rgb_of(CANVAS))
-            .key_context("Canvas")
+            .key_context(shortcuts::CANVAS)
             .track_focus(&self.canvas_focus)
             .cursor(match self.drag {
                 Drag::Pan { .. } => gpui::CursorStyle::ClosedHand,
                 Drag::Connect { .. } => gpui::CursorStyle::Crosshair,
                 _ => gpui::CursorStyle::Arrow,
             })
-            .on_action(cx.listener(Self::delete_selection))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_move(cx.listener(Self::mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
@@ -2229,27 +2682,35 @@ impl Editor {
                             .child(div().font_weight(FontWeight::SEMIBOLD).child(n.to_string())),
                     );
                 }
-                let shortcuts = [
-                    ("Open a system or container", "Double-click"),
-                    ("Connect two elements", "Drag +  or Shift-drag"),
-                    ("Go up a level", "Esc"),
-                    ("Delete selection", "Del"),
-                    ("Undo / Redo", "Ctrl Z / Ctrl Shift Z"),
-                    ("Save / Open", "Ctrl S / Ctrl O"),
-                    ("Fit to screen", "Ctrl 0"),
+                let shortcuts: [(&str, Option<String>); 7] = [
+                    ("Add from the palette", Some("1 – 4".into())),
+                    ("Open a system or container", shortcuts::display_for(&OpenSelected)),
+                    ("Go up a level", shortcuts::display_for(&GoUp)),
+                    ("Select next box", shortcuts::display_for(&SelectNext)),
+                    ("Move the selected box", Some("← ↑ → ↓".into())),
+                    ("Rename", shortcuts::display_for(&Rename)),
+                    ("Fit to screen", shortcuts::display_for(&FitView)),
                 ];
                 let mut keys = div().flex().flex_col().gap(px(7.0));
                 for (what, key) in shortcuts {
                     keys = keys.child(
                         div()
                             .flex()
+                            .items_center()
                             .justify_between()
                             .gap(px(8.0))
                             .text_size(px(12.0))
                             .child(div().text_color(rgb_of(TEXT_MUTED)).child(what))
-                            .child(div().text_color(rgb_of(TEXT_FAINT)).whitespace_nowrap().child(key)),
+                            .child(div().text_color(rgb_of(TEXT_FAINT)).whitespace_nowrap().child(key.unwrap_or_default())),
                     );
                 }
+                let all_key = shortcuts::display_for(&ShowShortcuts).unwrap_or_default();
+                keys = keys.child(
+                    button("all-shortcuts", format!("All keyboard shortcuts  ·  {all_key}"), cx, |this, w, cx| {
+                        this.show_shortcuts(&ShowShortcuts, w, cx)
+                    })
+                    .mt(px(4.0)),
+                );
                 div()
                     .flex()
                     .flex_col()
