@@ -415,10 +415,13 @@ impl Editor {
                 (Kind::Person, false, Shape::Box, "Person", "A user or role"),
                 (Kind::SoftwareSystem, true, Shape::Box, "External System", "A system you rely on"),
             ],
-            Some(_) => vec![
+            Some(Kind::Container) => vec![
                 (Kind::Component, false, Shape::Box, "Component", "A module inside it"),
                 (Kind::Person, false, Shape::Box, "Person", "A user or role"),
                 (Kind::SoftwareSystem, true, Shape::Box, "External System", "A system you rely on"),
+            ],
+            Some(_) => vec![
+                (Kind::Code, false, Shape::Box, "Code", "A class, interface or function"),
             ],
         }
     }
@@ -443,7 +446,7 @@ impl Editor {
     fn add_element(&mut self, kind: Kind, external: bool, shape: Shape, window: &mut Window, cx: &mut Context<Self>) {
         self.push_undo();
         let parent = match kind {
-            Kind::Container | Kind::Component => self.focus.clone(),
+            Kind::Container | Kind::Component | Kind::Code => self.focus.clone(),
             _ => None,
         };
         let name = match (kind, external, shape) {
@@ -1782,8 +1785,9 @@ fn node_colors(e: &Element) -> (u32, u32) {
         (Kind::SoftwareSystem, _) => SYSTEM,
         (Kind::Container, _) => CONTAINER,
         (Kind::Component, _) => COMPONENT,
+        (Kind::Code, _) => CODE,
     };
-    let fg = if e.kind == Kind::Component && !e.external { 0x0b2545 } else { 0xffffff };
+    let fg = if matches!(e.kind, Kind::Component | Kind::Code) && !e.external { 0x0b2545 } else { 0xffffff };
     (bg, fg)
 }
 
@@ -1993,6 +1997,7 @@ fn swatch(kind: Kind, external: bool, shape: Shape, s: f32) -> Div {
         (Kind::SoftwareSystem, _) => SYSTEM,
         (Kind::Container, _) => CONTAINER,
         (Kind::Component, _) => COMPONENT,
+        (Kind::Code, _) => CODE,
     };
     let base = div().flex_none().bg(rgb_of(color)).border_1().border_color(shade(color, 0.25));
     match (kind, shape) {
@@ -2102,7 +2107,8 @@ impl Editor {
         match self.focus.as_ref().and_then(|f| self.ws.element(f)).map(|e| e.kind) {
             None => ("Level 1", "System Context"),
             Some(Kind::SoftwareSystem) => ("Level 2", "Containers"),
-            Some(_) => ("Level 3", "Components"),
+            Some(Kind::Container) => ("Level 3", "Components"),
+            Some(_) => ("Level 4", "Code"),
         }
     }
 
@@ -2358,7 +2364,7 @@ impl Editor {
             ("Move a box", "Drag it"),
             ("Pan", "Drag the background"),
             ("Zoom", "Scroll"),
-            ("Open a system or container", "Double-click"),
+            ("Open a system, container or component", "Double-click"),
             ("Connect two boxes", "Drag the + handle"),
             ("Connect (alternative)", "Shift-drag a box"),
         ];
@@ -2961,7 +2967,10 @@ impl Editor {
                 Some(e) if e.kind == Kind::SoftwareSystem => {
                     ("No containers yet", "Add the apps, services and databases this system is made of.")
                 }
-                Some(_) => ("No components yet", "Add the main modules inside this container."),
+                Some(e) if e.kind == Kind::Container => {
+                    ("No components yet", "Add the main modules inside this container.")
+                }
+                Some(_) => ("No code yet", "Add the classes, interfaces or functions this component is made of."),
             };
             root = root.child(
                 div()
@@ -3327,7 +3336,7 @@ impl Editor {
                 }
                 let shortcuts: [(&str, Option<String>); 7] = [
                     ("Add from the palette", Some("1 – 4".into())),
-                    ("Open a system or container", shortcuts::display_for(&OpenSelected, cx)),
+                    ("Open a system, container or component", shortcuts::display_for(&OpenSelected, cx)),
                     ("Go up a level", shortcuts::display_for(&GoUp, cx)),
                     ("Select next box", shortcuts::display_for(&SelectNext, cx)),
                     ("Move the selected box", Some("← ↑ → ↓".into())),

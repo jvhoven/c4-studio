@@ -11,10 +11,59 @@ fn q(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "'").replace('\n', " "))
 }
 
+/// Level 4 has no C4 syntax in Mermaid, so a component's code is drawn as a
+/// UML class diagram, which is what the C4 model suggests for this level.
+fn class_diagram(
+    ws: &Workspace,
+    focus: &crate::model::Element,
+    d: &crate::model::Diagram,
+    ids: &std::collections::HashMap<String, String>,
+) -> String {
+    let label = |t: &str| t.replace('"', "'").replace('\n', " ");
+    let class = |id: &str, pad: &str, s: &mut String| {
+        let e = ws.element(id).unwrap();
+        let note = if e.kind == Kind::Code && !e.technology.is_empty() { e.technology.clone() } else { e.kind.label().to_string() };
+        let _ = writeln!(s, "{pad}class {}[\"{}\"] {{\n{pad}    <<{}>>\n{pad}}}", ids[id], label(&e.name), label(&note).replace(['<', '>'], ""));
+    };
+    let mut s = String::new();
+    let _ = writeln!(s, "---\ntitle: \"{}\"\n---", label(&format!("Code: {}", focus.name)));
+    let _ = writeln!(s, "classDiagram");
+    for id in d.nodes.iter().filter(|id| !d.inner.contains(*id)) {
+        class(id, "    ", &mut s);
+    }
+    let _ = writeln!(s, "    namespace {} {{", ids[&focus.id]);
+    for id in d.nodes.iter().filter(|id| d.inner.contains(*id)) {
+        class(id, "        ", &mut s);
+    }
+    let _ = writeln!(s, "    }}");
+    for e in &d.edges {
+        let mut text = e.description.clone();
+        if !e.technology.is_empty() {
+            text = format!("{text} [{}]", e.technology);
+        }
+        let text = label(text.trim()).replace(':', " ");
+        if text.is_empty() {
+            let _ = writeln!(s, "    {} --> {}", ids[&e.source], ids[&e.target]);
+        } else {
+            let _ = writeln!(s, "    {} --> {} : {text}", ids[&e.source], ids[&e.target]);
+        }
+    }
+    for id in d.nodes.iter().filter(|id| d.inner.contains(*id)) {
+        let e = ws.element(id).unwrap();
+        if !e.description.trim().is_empty() {
+            let _ = writeln!(s, "    note for {} \"{}\"", ids[id], label(&e.description));
+        }
+    }
+    s
+}
+
 pub fn to_mermaid(ws: &Workspace, focus: Option<&str>) -> String {
     let ids = identifiers(ws);
     let d = ws.diagram(focus);
     let focus_el = focus.and_then(|f| ws.element(f));
+    if let Some(f) = focus_el.filter(|e| e.kind == Kind::Component) {
+        return class_diagram(ws, f, &d, &ids);
+    }
     let mut s = String::new();
     let header = match focus_el.map(|e| e.kind) {
         None => "C4Context",
@@ -43,7 +92,7 @@ pub fn to_mermaid(ws: &Workspace, focus: Option<&str>) -> String {
                 q(&e.technology),
                 q(&e.description)
             ),
-            Kind::Component => format!(
+            Kind::Component | Kind::Code => format!(
                 "Component{db}{ext}({}, {}, {}, {})",
                 ids[id],
                 q(&e.name),

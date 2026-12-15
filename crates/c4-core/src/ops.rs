@@ -109,8 +109,8 @@ pub fn path_of(ws: &Workspace, id: &str) -> String {
 }
 
 /// Adds an element after checking C4's nesting rules: containers live in
-/// software systems, components in containers, people and systems at the
-/// top level.
+/// software systems, components in containers, code elements in components,
+/// people and systems at the top level.
 pub fn add_element(ws: &mut Workspace, kind: Kind, name: &str, parent: Option<&str>) -> Result<String> {
     let parent_kind = parent.map(|p| ws.element(p).map(|e| e.kind).ok_or_else(|| anyhow!("no element {p}"))).transpose()?;
     match (kind.parent_kind(), parent_kind) {
@@ -131,7 +131,8 @@ pub fn parse_kind(s: &str) -> Result<Kind> {
         "system" | "software-system" | "softwaresystem" => Kind::SoftwareSystem,
         "container" => Kind::Container,
         "component" => Kind::Component,
-        other => bail!("unknown kind \"{other}\": use person, system, container or component"),
+        "code" | "class" | "interface" | "function" | "module" => Kind::Code,
+        other => bail!("unknown kind \"{other}\": use person, system, container, component or code"),
     })
 }
 
@@ -174,7 +175,7 @@ pub fn validate(ws: &Workspace, known_icon: impl Fn(&str) -> bool) -> Vec<Issue>
             (None, Some(Some(_))) => err(Some(&e.id), format!("{} can't be nested inside another element", e.name)),
             _ => {}
         }
-        if ws.chain(&e.id).len() > 3 {
+        if ws.chain(&e.id).len() > 4 {
             err(Some(&e.id), format!("{} is nested too deeply (or in a loop)", e.name));
         }
     }
@@ -273,5 +274,66 @@ mod tests {
         let leftovers = std::fs::read_dir(&dir).unwrap().count();
         assert_eq!(leftovers, 1);
         std::fs::remove_dir_all(dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod code_level {
+    use super::*;
+
+    fn model() -> (Workspace, String, String, String, String) {
+        let mut ws = Workspace::new("T");
+        let shop = add_element(&mut ws, Kind::SoftwareSystem, "Shop", None).unwrap();
+        let api = add_element(&mut ws, Kind::Container, "API", Some(&shop)).unwrap();
+        let orders = add_element(&mut ws, Kind::Component, "Orders", Some(&api)).unwrap();
+        let billing = add_element(&mut ws, Kind::Component, "Billing", Some(&api)).unwrap();
+        (ws, shop, api, orders, billing)
+    }
+
+    #[test]
+    fn code_lives_in_components_only() {
+        let (mut ws, shop, api, orders, _) = model();
+        assert!(add_element(&mut ws, Kind::Code, "OrderService", Some(&orders)).is_ok());
+        assert!(add_element(&mut ws, Kind::Code, "X", Some(&api)).is_err());
+        assert!(add_element(&mut ws, Kind::Code, "X", Some(&shop)).is_err());
+        assert!(add_element(&mut ws, Kind::Code, "X", None).is_err());
+        let code = ws.children(Some(&orders)).next().unwrap().id.clone();
+        assert!(add_element(&mut ws, Kind::Code, "Nested", Some(&code)).is_err());
+        assert!(validate(&ws, |_| true).iter().all(|i| i.level != Level::Error));
+        assert_eq!(parse_kind("class").unwrap(), Kind::Code);
+    }
+
+    #[test]
+    fn level_four_diagram_shows_the_code_and_lifts_outside_relationships() {
+        let (mut ws, _, _, orders, billing) = model();
+        let service = add_element(&mut ws, Kind::Code, "OrderService", Some(&orders)).unwrap();
+        let repo = add_element(&mut ws, Kind::Code, "OrderRepository", Some(&orders)).unwrap();
+        let charge = add_element(&mut ws, Kind::Code, "Charger", Some(&billing)).unwrap();
+        ws.add_relationship(&service, &repo, "reads through");
+        ws.add_relationship(&service, &charge, "charges with");
+        let d = ws.diagram(Some(&orders));
+        assert_eq!(d.inner.len(), 2);
+        // Charger is seen from here as its component, Billing.
+        assert!(d.nodes.contains(&billing) && !d.nodes.contains(&charge));
+        assert_eq!(d.edges.len(), 2);
+    }
+
+    #[test]
+    fn exports_handle_the_code_level() {
+        let (mut ws, _, _, orders, billing) = model();
+        let service = add_element(&mut ws, Kind::Code, "OrderService", Some(&orders)).unwrap();
+        let charge = add_element(&mut ws, Kind::Code, "Charger", Some(&billing)).unwrap();
+        ws.elements.iter_mut().find(|e| e.id == service).unwrap().technology = "Class".into();
+        ws.add_relationship(&service, &charge, "charges with");
+
+        let mermaid = crate::mermaid::to_mermaid(&ws, Some(&orders));
+        assert!(mermaid.contains("classDiagram"), "{mermaid}");
+        assert!(mermaid.contains("OrderService") && mermaid.contains("<<Class>>"), "{mermaid}");
+        assert!(mermaid.contains("-->") && mermaid.contains("charges with"), "{mermaid}");
+
+        let dsl = crate::dsl::to_structurizr_dsl(&ws);
+        assert!(!dsl.contains("OrderService") && !dsl.contains("Charger"), "{dsl}");
+        // The relationship is written between the two components instead.
+        assert!(dsl.contains("charges with"), "{dsl}");
     }
 }

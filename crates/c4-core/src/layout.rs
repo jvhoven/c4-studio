@@ -93,7 +93,7 @@ fn layered(n: usize, edges: &[(usize, usize)]) -> Vec<Vec<(usize, f32)>> {
             local[g] = li;
         }
         let local_edges: Vec<(usize, usize)> = edges.iter().map(|&(a, b)| (local[a], local[b])).collect();
-        for row in layered_connected(connected.len(), &local_edges) {
+        for row in layered_connected(connected.len(), &local_edges, None) {
             rows.push(row.into_iter().map(|(li, x)| (connected[li], x)).collect());
         }
     }
@@ -110,10 +110,11 @@ fn layered(n: usize, edges: &[(usize, usize)]) -> Vec<Vec<(usize, f32)>> {
     rows
 }
 
-/// The layered layout for boxes that all have at least one arrow.
-fn layered_connected(m: usize, edges: &[(usize, usize)]) -> Vec<Vec<(usize, f32)>> {
-    // 1. Break cycles: edges that close a loop in a depth-first walk are
-    //    left out of the layering (they still get drawn, pointing upwards).
+/// Breaks cycles and gives every box a row: one below the lowest box that
+/// points at it. Returns the edges that kept their direction and each box's
+/// row. Edges that close a loop are left out (they still get drawn, pointing
+/// upwards).
+fn assign_layers(m: usize, edges: &[(usize, usize)]) -> (Vec<(usize, usize)>, Vec<usize>) {
     let mut out = vec![vec![]; m];
     for &(a, b) in edges {
         out[a].push(b);
@@ -138,8 +139,6 @@ fn layered_connected(m: usize, edges: &[(usize, usize)]) -> Vec<Vec<(usize, f32)
             walk(s, &out, &mut state, &mut dag);
         }
     }
-
-    // 2. Layers: one below the lowest box pointing at it.
     let mut indegree = vec![0usize; m];
     let mut next = vec![vec![]; m];
     for &(a, b) in &dag {
@@ -160,6 +159,21 @@ fn layered_connected(m: usize, edges: &[(usize, usize)]) -> Vec<Vec<(usize, f32)
             }
         }
     }
+    (dag, layer)
+}
+
+/// The layered layout. With `fixed`, every box is put in the given row
+/// instead (arrows that don't point downwards are then ignored).
+fn layered_connected(m: usize, edges: &[(usize, usize)], fixed: Option<&[usize]>) -> Vec<Vec<(usize, f32)>> {
+    let (dag, layer) = match fixed {
+        Some(rows) => {
+            let mut seen = HashSet::new();
+            let dag: Vec<(usize, usize)> =
+                edges.iter().copied().filter(|&(a, b)| rows[a] < rows[b] && seen.insert((a, b))).collect();
+            (dag, rows.to_vec())
+        }
+        None => assign_layers(m, edges),
+    };
 
     // 3. Stand-ins for arrows that skip rows, so every edge joins
     //    neighbouring rows.
@@ -348,59 +362,28 @@ impl Workspace {
                 .filter_map(|&(a, b)| Some((*local.get(&a)?, *local.get(&b)?)))
                 .collect();
 
+            // People and the boxes that call into the diagram go above it,
+            // everything else below. The inner boxes keep their own rows in
+            // between, so the boundary around them never swallows an outside
+            // box, and long arrows get routed around the boxes they pass.
             let is_top = |c: usize| {
                 self.element(&ids[c]).map(|e| e.kind) == Some(Kind::Person)
                     || (edges.iter().any(|&(a, b)| a == c && is_inner.contains(&b))
                         && !edges.iter().any(|&(a, b)| b == c && is_inner.contains(&a)))
             };
             let (top, bottom): (Vec<usize>, Vec<usize>) = context.iter().copied().partition(|&c| is_top(c));
-
+            let (_, inner_layer) = assign_layers(inner.len(), &inner_edges);
+            let depth = inner_layer.iter().max().map_or(0, |m| m + 1);
             let base = usize::from(!top.is_empty());
-            let inner_rows = layered(inner.len(), &inner_edges);
-            let mut inner_x: HashMap<usize, f32> = HashMap::new();
-            for (r, row) in inner_rows.iter().enumerate() {
-                for &(li, x) in row {
-                    inner_x.insert(inner[li], x);
-                    placed.push((inner[li], x, base + r));
-                }
+            let mut row_of = vec![0usize; n];
+            for (li, &g) in inner.iter().enumerate() {
+                row_of[g] = base + inner_layer[li];
             }
-
-            // A row of outside boxes, each as near as it can get to the
-            // inner boxes it's connected to.
-            let mut context_row = |members: &[usize], row: usize| {
-                let mut wanted: Vec<(f32, usize)> = members
-                    .iter()
-                    .map(|&c| {
-                        let xs: Vec<f32> = edges
-                            .iter()
-                            .filter_map(|&(a, b)| {
-                                if a == c {
-                                    inner_x.get(&b).copied()
-                                } else if b == c {
-                                    inner_x.get(&a).copied()
-                                } else {
-                                    None
-                                }
-                            })
-                            .collect();
-                        let want = if xs.is_empty() { 0.0 } else { xs.iter().sum::<f32>() / xs.len() as f32 };
-                        (want, c)
-                    })
-                    .collect();
-                wanted.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-                let want: Vec<f32> = wanted.iter().map(|w| w.0).collect();
-                let mut gaps = vec![GAP_X; want.len()];
-                gaps[0] = 0.0;
-                let xs = pack(&want, &vec![1.0; want.len()], &gaps);
-                for (i, (_, c)) in wanted.iter().enumerate() {
-                    placed.push((*c, xs[i], row));
-                }
-            };
-            if !top.is_empty() {
-                context_row(&top, 0);
+            for &c in &bottom {
+                row_of[c] = base + depth;
             }
-            if !bottom.is_empty() {
-                context_row(&bottom, base + inner_rows.len());
+            for (r, row) in layered_connected(n, &edges, Some(&row_of)).into_iter().enumerate() {
+                placed.extend(row.into_iter().map(|(b, x)| (b, x, r)));
             }
         }
 
@@ -532,5 +515,27 @@ mod tests {
         let f = Some(shop.as_str());
         let (u, w, a, m) = (pos(&ws, f, &person), pos(&ws, f, &web), pos(&ws, f, &api), pos(&ws, f, &mail));
         assert!(u.y < w.y && w.y < a.y && a.y < m.y);
+    }
+
+    #[test]
+    fn arrows_to_outside_boxes_clear_the_inner_boxes_they_pass() {
+        let mut ws = Workspace::new("t");
+        let shop = ws.add_element(Kind::SoftwareSystem, "Shop", None);
+        let a = ws.add_element(Kind::Container, "A", Some(&shop));
+        let b = ws.add_element(Kind::Container, "B", Some(&shop));
+        let c = ws.add_element(Kind::Container, "C", Some(&shop));
+        let ext = ws.add_element(Kind::SoftwareSystem, "Mail", None);
+        ws.add_relationship(&a, &b, "");
+        ws.add_relationship(&b, &c, "");
+        ws.add_relationship(&a, &ext, "");
+        let d = ws.diagram(Some(&shop));
+        ws.auto_layout(&d);
+        let f = Some(shop.as_str());
+        let (pa, pb, pe) = (pos(&ws, f, &a), pos(&ws, f, &b), pos(&ws, f, &ext));
+        let t = (pb.y - pa.y) / (pe.y - pa.y);
+        let line_x = pa.x + (pe.x - pa.x) * t;
+        assert!((pb.x - line_x).abs() >= NODE_W / 2.0, "B at {} is on the arrow at {line_x}", pb.x);
+        // The outside box stays below every inner box.
+        assert!(pe.y > pos(&ws, f, &c).y);
     }
 }

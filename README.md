@@ -9,8 +9,9 @@ You draw one model and look at it at different zoom levels:
 | 1 | System Context | People and software systems |
 | 2 | Containers | The apps, services and databases inside one system |
 | 3 | Components | The modules inside one container |
+| 4 | Code | The classes, interfaces and functions inside one component |
 
-Double-click a system or container to go one level down. The breadcrumb at the top (or **Esc**) takes you back up.
+Double-click a system, container or component to go one level down. The breadcrumb at the top (or **Esc**) takes you back up.
 
 ## Features
 
@@ -162,7 +163,7 @@ Every command is in the menu bar with its shortcut: the native menu bar on macOS
 | Select next / previous box | `Tab` / `Shift+Tab` |
 | Move the selected box | Arrow keys; with `Shift`, five times further |
 | Auto layout | `Ctrl+Shift+L`, or Arrange → Auto Layout: arranges the open diagram top to bottom along the relationships |
-| Open a system or container | `Enter`, or double-click |
+| Open a system, container or component | `Enter`, or double-click |
 | Go up a level / to the landscape | `Ctrl+↑` / `Ctrl+Shift+↑` |
 | Deselect, then go up | `Esc` |
 | Delete | `Delete` or `Backspace` |

@@ -206,7 +206,7 @@ function ctx.selection()
   end
 end
 
---- The system or container whose diagram is shown, or nil on the landscape.
+--- The system, container or component whose diagram is shown, or nil on the landscape.
 function ctx.focus()
   local id = host().focus()
   return id and element(id)
@@ -240,7 +240,7 @@ function ctx.relationships(of)
   return out
 end
 
---- Adds an element. kind: "person", "system", "container" or "component".
+--- Adds an element. kind: "person", "system", "container", "component" or "code".
 --- opts: { parent =, description =, technology =, external =, database =, icon = }
 function ctx.add(kind, name, opts)
   opts = opts or {}
@@ -265,7 +265,7 @@ function ctx.select(x)
   host().select(x and id_of(x))
 end
 
---- Shows the inside of a system or container (nil: the landscape).
+--- Shows the inside of a system, container or component (nil: the landscape).
 function ctx.open(x)
   host().open(x and id_of(x))
 end
