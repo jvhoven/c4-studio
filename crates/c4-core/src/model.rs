@@ -1,5 +1,5 @@
-//! The C4 model: people, software systems, containers, components and the
-//! relationships between them, plus the logic that turns the model into the
+//! The C4 model: people, software systems, containers, components, code
+//! elements and the relationships between them, plus the logic that turns the model into the
 //! diagram shown at each C4 level.
 
 use serde::{Deserialize, Serialize};
@@ -12,6 +12,8 @@ pub enum Kind {
     SoftwareSystem,
     Container,
     Component,
+    /// Level 4: a class, interface, function or module inside a component.
+    Code,
 }
 
 impl Kind {
@@ -21,6 +23,7 @@ impl Kind {
             Kind::SoftwareSystem => "Software System",
             Kind::Container => "Container",
             Kind::Component => "Component",
+            Kind::Code => "Code",
         }
     }
 
@@ -30,6 +33,7 @@ impl Kind {
             Kind::SoftwareSystem => "systems",
             Kind::Container => "containers",
             Kind::Component => "components",
+            Kind::Code => "code elements",
         }
     }
 
@@ -38,12 +42,13 @@ impl Kind {
         match self {
             Kind::SoftwareSystem => Some(Kind::Container),
             Kind::Container => Some(Kind::Component),
+            Kind::Component => Some(Kind::Code),
             _ => None,
         }
     }
 
     pub fn has_technology(self) -> bool {
-        matches!(self, Kind::Container | Kind::Component)
+        matches!(self, Kind::Container | Kind::Component | Kind::Code)
     }
 
     /// The kind an element of this kind must be nested in, if any.
@@ -51,6 +56,7 @@ impl Kind {
         match self {
             Kind::Container => Some(Kind::SoftwareSystem),
             Kind::Component => Some(Kind::Container),
+            Kind::Code => Some(Kind::Component),
             _ => None,
         }
     }
@@ -61,6 +67,7 @@ impl Kind {
             Kind::SoftwareSystem => "system",
             Kind::Container => "container",
             Kind::Component => "component",
+            Kind::Code => "code",
         }
     }
 
@@ -244,6 +251,7 @@ impl Workspace {
             Kind::SoftwareSystem => "system",
             Kind::Container => "container",
             Kind::Component => "component",
+            Kind::Code => "code",
         });
         self.elements.push(Element {
             id: id.clone(),
@@ -461,13 +469,14 @@ impl Workspace {
         changed
     }
 
-    pub fn counts(&self) -> [(Kind, usize); 4] {
+    pub fn counts(&self) -> [(Kind, usize); 5] {
         let n = |k| self.elements.iter().filter(|e| e.kind == k).count();
         [
             (Kind::Person, n(Kind::Person)),
             (Kind::SoftwareSystem, n(Kind::SoftwareSystem)),
             (Kind::Container, n(Kind::Container)),
             (Kind::Component, n(Kind::Component)),
+            (Kind::Code, n(Kind::Code)),
         ]
     }
 }

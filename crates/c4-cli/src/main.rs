@@ -64,14 +64,14 @@ enum Command {
     /// Everything about one element: fields, children and relationships.
     Get { element: String },
     /// What a diagram shows: the landscape (no argument), or the inside of a
-    /// system or container, with relationships lifted to that level.
+    /// system, container or component, with relationships lifted to that level.
     View { element: Option<String> },
-    /// Add a person, system, container or component. Prints its id.
+    /// Add a person, system, container, component or code element. Prints its id.
     Add {
-        /// person, system, container or component
+        /// person, system, container, component or code (a class, interface or function)
         kind: String,
         name: String,
-        /// The system (for a container) or container (for a component) it belongs to.
+        /// The system (for a container), container (for a component) or component (for code) it belongs to.
         #[arg(long = "in")]
         parent: Option<String>,
         #[arg(short, long, default_value = "")]
@@ -141,7 +141,7 @@ enum Command {
     Export {
         #[arg(long, value_enum, default_value = "mermaid")]
         format: Format,
-        /// For Mermaid: the system or container whose inside to draw.
+        /// For Mermaid: the system, container or component whose inside to draw.
         #[arg(long)]
         view: Option<String>,
         /// Write to a file instead of printing.
@@ -463,13 +463,14 @@ fn run(cli: Cli) -> Result<ExitCode> {
             if let Some(f) = &focus
                 && ws.element(f).and_then(|e| e.kind.child_kind()).is_none()
             {
-                bail!("only systems and containers have a diagram of their insides");
+                bail!("only systems, containers and components have a diagram of their insides");
             }
             let d = ws.diagram(focus.as_deref());
             let level = match focus.as_ref().and_then(|f| ws.element(f)).map(|e| e.kind) {
                 None => "Level 1: System Context".to_string(),
                 Some(Kind::SoftwareSystem) => format!("Level 2: Containers of {}", ws.name_of(focus.as_ref().unwrap())),
-                Some(_) => format!("Level 3: Components of {}", ws.name_of(focus.as_ref().unwrap())),
+                Some(Kind::Container) => format!("Level 3: Components of {}", ws.name_of(focus.as_ref().unwrap())),
+                Some(_) => format!("Level 4: Code of {}", ws.name_of(focus.as_ref().unwrap())),
             };
             if json_out {
                 print_json(json!({

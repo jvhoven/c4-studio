@@ -26,6 +26,7 @@ can watch while you work. Never edit the JSON by hand; always go through `c4`.
 | `system`    | top level           | A software system; `--external` if someone else owns it   |
 | `container` | a system            | Something that runs or stores data: app, API, DB, queue    |
 | `component` | a container         | A module inside a container: controller, service, handler |
+| `code`      | a component         | Level 4: a class, interface or function; put "Class", "Interface" etc. in `-t` |
 
 Relationships connect any two elements that aren't nested in each other. Draw
 them at the most detailed level you know (component → container, say): the
@@ -45,6 +46,7 @@ c4 show "Ticketing"        # one system and everything inside it
 c4 view                    # Level 1: what the landscape diagram shows
 c4 view "Ticketing"        # Level 2: containers of a system, plus what's around it
 c4 view "Ticket API"       # Level 3: components of a container
+c4 view "Pay Handler"      # Level 4: code inside a component
 c4 get "Ticket API"        # fields, children, incoming/outgoing relationships
 c4 list --kind container --in "Ticketing"
 c4 validate                # errors exit 1; warnings flag missing descriptions etc.
@@ -84,6 +86,10 @@ Good models:
 - Word relationships as what the source does: "Reads orders from",
   "Sends emails using". Add a protocol with `-t`.
 - Mark databases, buckets and tables with `--database`.
+- Level 4 (`code`) is optional and only worth it for the few components the
+  reader needs to see inside. Exports: Mermaid draws it as a class diagram;
+  Structurizr DSL has no code level, so those elements are left out and their
+  relationships are written against the components that hold them.
 - Keep a diagram to about 5–12 boxes; split bigger systems into more containers
   or components rather than piling up elements.
 - When documenting an existing codebase, read it first (deploy configs, service

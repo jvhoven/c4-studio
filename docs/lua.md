@@ -124,7 +124,7 @@ Commands and hooks receive `ctx`. Through it they read and change the model.
 | | |
 |---|---|
 | `ctx.selection()` | The selected element or relationship, or `nil` |
-| `ctx.focus()` | The system or container whose diagram is open, or `nil` on the landscape |
+| `ctx.focus()` | The system, container or component whose diagram is open, or `nil` on the landscape |
 | `ctx.get(ref)` | An element by id, name or path (`"Shop/API"`), or `nil` |
 | `ctx.elements(filter)` | Elements matching `{ kind =, parent =, name =, external = }`; every field is optional, and `name` matches part of the name |
 | `ctx.relationships(of)` | All relationships, or only those that cross the edge of element `of` |
@@ -134,7 +134,7 @@ Commands and hooks receive `ctx`. Through it they read and change the model.
 
 | | |
 |---|---|
-| `ctx.add(kind, name, opts)` | Adds an element. `kind` is `person`, `system`, `container` or `component`. `opts` can set `parent`, `description`, `technology`, `external`, `database` and `icon`. Returns the element |
+| `ctx.add(kind, name, opts)` | Adds an element. `kind` is `person`, `system`, `container`, `component` or `code`. `opts` can set `parent`, `description`, `technology`, `external`, `database` and `icon`. Returns the element |
 | `ctx.connect(a, b, opts)` | Adds the relationship "a uses b". `opts` can set `description` and `technology` |
 | `ctx.remove(x)` | Removes an element (with everything inside it) or a relationship |
 

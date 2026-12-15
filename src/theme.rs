@@ -23,6 +23,7 @@ pub const PERSON: u32 = 0x0b3d6e;
 pub const SYSTEM: u32 = 0x1565c0;
 pub const CONTAINER: u32 = 0x2f7fd1;
 pub const COMPONENT: u32 = 0x7fb2ea;
+pub const CODE: u32 = 0xcfe2f7;
 pub const EXTERNAL: u32 = 0x5b6573;
 pub const EXTERNAL_PERSON: u32 = 0x4a525e;
 

@@ -50,7 +50,8 @@ pub fn to_structurizr_dsl(ws: &Workspace) -> String {
             Kind::Person => "person",
             Kind::SoftwareSystem => "softwareSystem",
             Kind::Container => "container",
-            Kind::Component => "component",
+            // Structurizr has no code level; these are never written.
+            Kind::Component | Kind::Code => "component",
         };
         let _ = write!(s, "{pad}{} = {keyword} {} {}", ids[id], quote(&e.name), quote(&e.description));
         if e.kind.has_technology() {
@@ -63,7 +64,8 @@ pub fn to_structurizr_dsl(ws: &Workspace) -> String {
         if e.shape == Shape::Database {
             tags.push("Database");
         }
-        let children: Vec<String> = ws.children(Some(id)).map(|c| c.id.clone()).collect();
+        let children: Vec<String> =
+            ws.children(Some(id)).filter(|c| c.kind != Kind::Code).map(|c| c.id.clone()).collect();
         if tags.is_empty() && children.is_empty() {
             let _ = writeln!(s);
             return;
@@ -88,8 +90,25 @@ pub fn to_structurizr_dsl(ws: &Workspace) -> String {
         write_element(ws, &ids, &e.id, 2, &mut s);
     }
     let _ = writeln!(s);
+    // Structurizr stops at components, so a relationship that touches a code
+    // element is written against the component that holds it.
+    let component_of = |id: &str| -> String {
+        let mut cur = id.to_string();
+        while let Some(e) = ws.element(&cur) {
+            match (&e.kind, &e.parent) {
+                (Kind::Code, Some(p)) => cur = p.clone(),
+                _ => break,
+            }
+        }
+        cur
+    };
+    let mut written = std::collections::HashSet::new();
     for r in &ws.relationships {
-        let _ = write!(s, "        {} -> {} {}", path(&r.source), path(&r.target), quote(&r.description));
+        let (source, target) = (component_of(&r.source), component_of(&r.target));
+        if source == target || !written.insert((source.clone(), target.clone(), r.description.clone())) {
+            continue;
+        }
+        let _ = write!(s, "        {} -> {} {}", path(&source), path(&target), quote(&r.description));
         if !r.technology.is_empty() {
             let _ = write!(s, " {}", quote(&r.technology));
         }
