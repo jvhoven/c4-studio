@@ -16,6 +16,7 @@ use c4_core::{
     mermaid,
     ops,
     model::{Diagram, Element, Kind, NODE_H, NODE_W, Pos, Shape, Workspace, box_exit, distance_to_segment},
+    route::{self, EdgeSpec, Rect},
 };
 use crate::{
     palette,
@@ -37,6 +38,7 @@ actions!(
         ExportDsl,
         CopyMermaid,
         AutoLayout,
+        ToggleArrowStyle,
         DeleteSelection,
         Rename,
         Cancel,
@@ -159,6 +161,8 @@ pub struct Editor {
     unread_errors: usize,
     errors_open: bool,
     needs_fit: bool,
+    /// Arrows drawn as straight lines instead of routed elbows.
+    straight_arrows: bool,
     icons: IconIndex,
     logo: Arc<Image>,
     icon_cache: HashMap<String, Option<Arc<Image>>>,
@@ -235,6 +239,7 @@ impl Editor {
             unread_errors: 0,
             errors_open: false,
             needs_fit: true,
+            straight_arrows: false,
             icons: IconIndex::load(None),
             logo: Arc::new(Image::from_bytes(
                 ImageFormat::Svg,
@@ -1618,17 +1623,59 @@ impl Editor {
             .collect()
     }
 
+    /// The size a relationship's label takes, in world units.
+    fn label_size(edge: &c4_core::model::Edge) -> (f32, f32) {
+        if edge.description.is_empty() && edge.technology.is_empty() {
+            return (0.0, 0.0);
+        }
+        let chars = edge.description.chars().count().max(edge.technology.chars().count() + 2);
+        let w = (chars as f32 * 6.4 + 18.0).clamp(48.0, 190.0);
+        let lines = f32::from(u8::from(!edge.description.is_empty())) * 16.0
+            + f32::from(u8::from(!edge.technology.is_empty())) * 14.0;
+        (w, lines + 8.0)
+    }
+
+    /// Where every arrow runs, in world space: a polyline from the source to
+    /// the target, and where its label goes.
+    fn edge_routes(&self, d: &Diagram) -> Vec<Option<route::Route>> {
+        if self.straight_arrows {
+            return self
+                .edge_lines(d)
+                .into_iter()
+                .map(|l| {
+                    l.map(|(a, b)| route::Route { points: vec![a, b], label: ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0) })
+                })
+                .collect();
+        }
+        let f = self.focus.as_deref();
+        let rects: std::collections::HashMap<String, Rect> = d
+            .nodes
+            .iter()
+            .filter_map(|id| {
+                let p = self.ws.position(f, id)?;
+                let person = self.ws.element(id)?.kind == Kind::Person;
+                let top = if person { p.y - HEAD } else { p.y };
+                Some((id.clone(), Rect::new(p.x, top, NODE_W, p.y + NODE_H - top)))
+            })
+            .collect();
+        let specs: Vec<EdgeSpec> = d
+            .edges
+            .iter()
+            .map(|e| EdgeSpec { source: &e.source, target: &e.target, label: Self::label_size(e) })
+            .collect();
+        route::route(&rects, &specs)
+    }
+
     fn edge_at(&self, d: &Diagram, s: (f32, f32)) -> Option<String> {
-        let lines = self.edge_lines(d);
+        let routes = self.edge_routes(d);
         let z = self.zoom;
-        for (edge, line) in d.edges.iter().zip(lines).rev() {
-            let Some((a, b)) = line else { continue };
-            let (a, b) = (self.to_screen(a), self.to_screen(b));
-            let mid = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
-            let on_label = !edge.description.is_empty()
-                && (s.0 - mid.0).abs() < 85.0 * z
-                && (s.1 - mid.1).abs() < 20.0 * z;
-            if on_label || distance_to_segment(s, a, b) < 7.0 {
+        for (edge, route) in d.edges.iter().zip(routes).rev() {
+            let Some(route) = route else { continue };
+            let pts: Vec<(f32, f32)> = route.points.iter().map(|&p| self.to_screen(p)).collect();
+            let label = self.to_screen(route.label);
+            let (lw, lh) = Self::label_size(edge);
+            let on_label = lw > 0.0 && (s.0 - label.0).abs() < lw / 2.0 * z + 4.0 && (s.1 - label.1).abs() < lh / 2.0 * z + 4.0;
+            if on_label || pts.windows(2).any(|w| distance_to_segment(s, w[0], w[1]) < 7.0) {
                 return edge.relationship_ids.first().cloned();
             }
         }
@@ -2078,6 +2125,12 @@ impl Render for Editor {
             .on_action(cx.listener(|this, _: &AddItem3, w, cx| this.add_item(2, w, cx)))
             .on_action(cx.listener(|this, _: &AddItem4, w, cx| this.add_item(3, w, cx)))
             .on_action(cx.listener(Self::auto_layout))
+            .on_action(cx.listener(|this, _: &ToggleArrowStyle, _, cx| {
+                this.straight_arrows = !this.straight_arrows;
+                let style = if this.straight_arrows { "Straight arrows" } else { "Elbow arrows" };
+                this.show_toast(style, cx);
+                cx.notify();
+            }))
             .on_action(cx.listener(|this, _: &NudgeLeft, _, cx| this.nudge(-NUDGE, 0.0, cx)))
             .on_action(cx.listener(|this, _: &NudgeRight, _, cx| this.nudge(NUDGE, 0.0, cx)))
             .on_action(cx.listener(|this, _: &NudgeUp, _, cx| this.nudge(0.0, -NUDGE, cx)))
@@ -2637,22 +2690,37 @@ impl Editor {
             })
             .collect();
 
-        // Edges in screen space.
-        struct EdgePaint {
-            a: (f32, f32),
-            b: (f32, f32),
-            selected: bool,
+        // Edges in screen space. The arrows of the box the pointer is on (or
+        // that is selected) stand out and the rest recede.
+        #[derive(Clone, Copy, PartialEq, PartialOrd)]
+        enum Tone {
+            Dim,
+            Normal,
+            Hot,
         }
-        let lines = self.edge_lines(d);
+        struct EdgePaint {
+            points: Vec<(f32, f32)>,
+            selected: bool,
+            tone: Tone,
+        }
+        let spotlight: Option<String> = selected_el.clone().or_else(|| if dragging { None } else { self.hover.clone() });
+        let routes = self.edge_routes(d);
         let mut edge_paints = vec![];
         let mut labels = vec![];
-        for (edge, line) in d.edges.iter().zip(lines) {
-            let Some((a, b)) = line else { continue };
-            let (a, b) = (self.to_screen(a), self.to_screen(b));
+        for (edge, route) in d.edges.iter().zip(routes) {
+            let Some(route) = route else { continue };
+            let points: Vec<(f32, f32)> = route.points.iter().map(|&p| self.to_screen(p)).collect();
             let selected = selected_rel.as_ref().is_some_and(|r| edge.relationship_ids.contains(r));
-            edge_paints.push(EdgePaint { a, b, selected });
-            labels.push((((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0), edge.clone(), selected));
+            let tone = match &spotlight {
+                Some(id) if edge.source == *id || edge.target == *id => Tone::Hot,
+                Some(_) if !selected => Tone::Dim,
+                _ => Tone::Normal,
+            };
+            edge_paints.push(EdgePaint { points, selected, tone });
+            labels.push((self.to_screen(route.label), edge.clone(), selected, tone == Tone::Dim));
         }
+        // Dim arrows first and highlighted ones last, so they end up on top.
+        edge_paints.sort_by(|a, b| (a.selected, a.tone).partial_cmp(&(b.selected, b.tone)).unwrap_or(std::cmp::Ordering::Equal));
 
         // Database bodies are painted, since a div can't be a cylinder.
         let mut cylinders = vec![];
@@ -2709,31 +2777,67 @@ impl Editor {
                     x += step;
                 }
 
-                // Relationships: dashed line plus a filled arrowhead.
+                // Relationships: dashed elbows with rounded corners, a dot at the
+                // source and a filled arrowhead at the target.
                 let az = z.clamp(0.6, 1.3);
+                let dist = |a: (f32, f32), b: (f32, f32)| ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt().max(0.001);
                 for e in &edge_paints {
-                    let color = if e.selected { rgb_of(SELECT) } else { rgb_of(EDGE) };
-                    let (dx, dy) = (e.b.0 - e.a.0, e.b.1 - e.a.1);
-                    let len = (dx * dx + dy * dy).sqrt();
+                    let color = if e.selected {
+                        rgb_of(SELECT)
+                    } else {
+                        match e.tone {
+                            Tone::Hot => rgb_of(ACCENT),
+                            Tone::Normal => rgb_of(EDGE),
+                            Tone::Dim => rgb_of(EDGE_DIM),
+                        }
+                    };
+                    let width = if e.selected { 2.4 } else if e.tone == Tone::Hot { 2.2 } else { 1.6 };
+                    let n = e.points.len();
+                    if n < 2 {
+                        continue;
+                    }
+                    let (last, prev) = (e.points[n - 1], e.points[n - 2]);
+                    let len = dist(last, prev);
                     if len < 2.0 {
                         continue;
                     }
-                    let (ux, uy) = (dx / len, dy / len);
+                    let (ux, uy) = ((last.0 - prev.0) / len, (last.1 - prev.1) / len);
                     let head = 12.0 * az;
-                    let end = (e.b.0 - ux * head * 0.8, e.b.1 - uy * head * 0.8);
-                    let mut line = PathBuilder::stroke(px(if e.selected { 2.4 } else { 1.6 }))
-                        .dash_array(&[px(7.0 * az), px(5.0 * az)]);
-                    line.move_to(pt(e.a.0, e.a.1));
-                    line.line_to(pt(end.0, end.1));
+                    let mut pts = e.points.clone();
+                    pts[n - 1] = (last.0 - ux * head * 0.8, last.1 - uy * head * 0.8);
+                    let mut line = PathBuilder::stroke(px(width)).dash_array(&[px(7.0 * az), px(5.0 * az)]);
+                    line.move_to(pt(pts[0].0, pts[0].1));
+                    for i in 1..n {
+                        let p = pts[i];
+                        if i + 1 < n {
+                            let (before, after) = (pts[i - 1], pts[i + 1]);
+                            let (d1, d2) = (dist(before, p), dist(p, after));
+                            let r = (10.0 * az).min(d1 / 2.0).min(d2 / 2.0);
+                            let a = (p.0 + (before.0 - p.0) / d1 * r, p.1 + (before.1 - p.1) / d1 * r);
+                            let b = (p.0 + (after.0 - p.0) / d2 * r, p.1 + (after.1 - p.1) / d2 * r);
+                            line.line_to(pt(a.0, a.1));
+                            line.curve_to(pt(b.0, b.1), pt(p.0, p.1));
+                        } else {
+                            line.line_to(pt(p.0, p.1));
+                        }
+                    }
                     if let Ok(path) = line.build() {
                         window.paint_path(path, color);
                     }
+                    let dot = 3.2 * az;
+                    window.paint_quad(
+                        fill(
+                            gpui::Bounds::new(pt(e.points[0].0 - dot, e.points[0].1 - dot), size(px(dot * 2.0), px(dot * 2.0))),
+                            color,
+                        )
+                        .corner_radii(px(dot)),
+                    );
                     let (nx, ny) = (-uy, ux);
                     let half = 5.5 * az;
                     let mut tip = PathBuilder::fill();
-                    tip.move_to(pt(e.b.0, e.b.1));
-                    tip.line_to(pt(e.b.0 - ux * head + nx * half, e.b.1 - uy * head + ny * half));
-                    tip.line_to(pt(e.b.0 - ux * head - nx * half, e.b.1 - uy * head - ny * half));
+                    tip.move_to(pt(last.0, last.1));
+                    tip.line_to(pt(last.0 - ux * head + nx * half, last.1 - uy * head + ny * half));
+                    tip.line_to(pt(last.0 - ux * head - nx * half, last.1 - uy * head - ny * half));
                     tip.close();
                     if let Ok(path) = tip.build() {
                         window.paint_path(path, color);
@@ -2883,19 +2987,23 @@ impl Editor {
             }
         }
 
-        for ((mx, my), edge, selected) in labels {
+        for ((mx, my), edge, selected, dim) in labels {
             if edge.description.is_empty() && edge.technology.is_empty() {
                 continue;
             }
             let w = 190.0 * z;
+            let (_, lh) = Self::label_size(&edge);
             root = root.child(
                 div()
                     .absolute()
                     .left(px(mx - w / 2.0))
-                    .top(px(my - 16.0 * z))
+                    .top(px(my - lh / 2.0 * z))
                     .w(px(w))
+                    .h(px(lh * z))
                     .flex()
                     .justify_center()
+                    .items_center()
+                    .when(dim, |s| s.opacity(0.35))
                     .child(
                         div()
                             .flex()

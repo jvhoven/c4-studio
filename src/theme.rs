@@ -17,6 +17,8 @@ pub const TEXT_FAINT: u32 = 0x5f6a7d;
 pub const ACCENT: u32 = 0x5aa9ff;
 pub const SELECT: u32 = 0xffc857;
 pub const EDGE: u32 = 0x7d8aa1;
+/// EDGE faded towards the canvas, for arrows that aren't the focus.
+pub const EDGE_DIM: u32 = 0x404857;
 pub const DANGER: u32 = 0xff6b6b;
 
 pub const PERSON: u32 = 0x0b3d6e;

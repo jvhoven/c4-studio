@@ -18,6 +18,7 @@ Double-click a system, container or component to go one level down. The breadcru
 - **One model, many diagrams.** Relationships you draw between components automatically show up one level higher, between their containers or systems ("implied relationships"). Duplicates are merged.
 - **Context comes along.** A container diagram shows the people and outside systems connected to that system's containers, outside a dashed boundary.
 - **Direct manipulation.** Drag boxes to move them. Drag the **+** handle, or Shift-drag a box, onto another box to connect them. Click a line or its label to edit it.
+- **Readable arrows.** Relationships are drawn as elbows that leave a box on the side facing their target, each with its own attachment point, routed around the boxes in between and kept apart from each other. Labels sit where they cover nothing. Hover or select a box and its arrows light up while the rest fade back. View → Toggle Straight Arrows switches to plain straight lines.
 - **Inspector.** Edit the name, description and technology. Mark elements as external, draw containers as databases, reverse or delete relationships, and see every relationship of an element and of the things inside it.
 - **Model tree.** Every element in a hierarchy. Click to jump to the diagram it's in.
 - **Undo/redo** for everything, including typing.

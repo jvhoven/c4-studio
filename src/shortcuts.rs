@@ -288,6 +288,8 @@ pub fn default_groups(add_labels: &[&str]) -> Vec<Group> {
                 cmd("Zoom Out", &["secondary--"], None, ZoomOut),
                 cmd("Actual Size", &["secondary-1"], None, ResetZoom),
                 cmd("Fit to Screen", &["secondary-0"], None, FitView),
+                Separator,
+                cmd("Toggle Straight Arrows", &[], None, ToggleArrowStyle),
             ],
         ),
         g(
